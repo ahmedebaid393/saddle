@@ -1,6 +1,7 @@
 from functools import lru_cache
 from typing import Literal
 
+from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -14,6 +15,8 @@ class Settings(BaseSettings):
 
     database_url: str = "postgresql+asyncpg://saddle:saddle@localhost:5432/saddle"
     redis_url: str = "redis://localhost:6379/0"
+
+    encryption_key: SecretStr
 
 
 @lru_cache

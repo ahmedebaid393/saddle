@@ -5,6 +5,7 @@ from sqlalchemy import pool
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
+import saddle.db.models  # noqa: F401
 from alembic import context
 from saddle.config import get_settings
 from saddle.db.base import Base
