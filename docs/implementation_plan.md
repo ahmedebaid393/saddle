@@ -3,7 +3,7 @@
 ## Goal Description
 Build **Saddle** (`/Users/ahmed.ebid/Documents/projects/saddle`), a standalone, open-source **AI Governance & Guardrails Runtime API** with an automated offline **Evaluation Suite**.
 
-Saddle sits in front of LLM/agent features to enforce company policies, prevent hallucinations, detect conflicting policies/facts on ingestion, gate risky actions behind **Human-in-the-Loop (HITL)** approval, persist crash-safe audit trails (including an event-driven local AWS serverless archive via LocalStack + Terraform), and measure quality systematically across prompt and model changes.
+Saddle sits in front of LLM/agent features to enforce company policies, prevent hallucinations, detect conflicting policies/facts on ingestion, gate risky actions behind **Human-in-the-Loop (HITL)** approval, persist crash-safe audit trails (including an event-driven local AWS serverless archive via `aws/aws-emulator` + Terraform), and measure quality systematically across prompt and model changes.
 
 > [!IMPORTANT]
 > **Learning-by-Doing Protocol (Strict Rule)**
@@ -24,8 +24,8 @@ Saddle sits in front of LLM/agent features to enforce company policies, prevent 
 | **Human-in-the-Loop (HITL)** | LangGraph `interrupt()` pauses medium/high-risk or low-grounding runs. `POST /runs/{id}/decision` supports `approve`, `reject`, and `revise` (feeds reviewer feedback back into the draft node with a `max_revisions` guard) |
 | **Online Guardrails (Hybrid)** | **Layer 1 (Fast/Local):** deterministic PII regex + hard policy thresholds + PyTorch `sentence-transformers` semantic checks (~20ms, \$0). **Layer 2 (Deep):** `PydanticAI` structured risk & hallucination judge |
 | **Policy / Fact Conflict Detection** | **Stateful 2-step resolution:** `POST /policies/ingest` checks active policies in the same `namespace` via `pgvector` similarity + `PydanticAI` structured conflict detector (`no_conflict \| contradiction \| duplicate \| overlap`). Conflicts are saved as `status="conflict_pending"` (inactive in RAG) and return `409 Conflict` with `policy_id` + `conflict_report`. User resolves via `POST /policies/{id}/resolve` (`replace \| ignore \| keep_both`); replaced policies are soft-archived (`status="superseded"`, `superseded_by_id`) for full audit history |
-| **Local AWS (LocalStack + Terraform IaC)** | Optional `localstack` Docker Compose profile (`profiles: [aws]`, port `4566`) provisioned declaratively via **Terraform** (`infra/terraform/`): **S3** (raw policy docs, immutable audit snapshots, eval reports), **Secrets Manager** (master Fernet encryption key with `.env` fallback), **SNS → SQS (+ Dead-Letter Queue) → Python AWS Lambda** (`lambdas/audit_archiver/`), **IAM** least-privilege roles, and **CloudWatch Logs**. Isolated in `src/saddle/infra/aws.py` so base dev & CI stay fast without AWS |
-| **Offline Evals** | Golden dataset (25–30 cases across `support` & `eng-ops`) + automated eval runner measuring decision accuracy, latency, token cost, and `LLM-as-a-Judge` faithfulness/compliance scores (archived to LocalStack S3 when enabled) |
+| **Local AWS (`aws/aws-emulator` + Terraform IaC)** | Optional `aws-emulator` Docker Compose profile (`profiles: [aws]`, official open-source Rust [aws/aws-emulator](https://github.com/aws/aws-emulator)) provisioned declaratively via **Terraform** (`infra/terraform/`): **S3** (raw policy docs, immutable audit snapshots, eval reports), **Secrets Manager** (master Fernet encryption key with `.env` fallback), **SNS → SQS (+ Dead-Letter Queue) → Python AWS Lambda** (`lambdas/audit_archiver/`), **IAM** roles, and **CloudWatch Logs**. Isolated in `src/saddle/infra/aws.py` so base dev & CI stay fast without AWS |
+| **Offline Evals** | Golden dataset (25–30 cases across `support` & `eng-ops`) + automated eval runner measuring decision accuracy, latency, token cost, and `LLM-as-a-Judge` faithfulness/compliance scores (archived to local AWS S3 when enabled) |
 | **README & Demo Video** | Expressive, architecture-first `README.md` + reproducible `scripts/demo.py` and a **60–90s end-to-end demo video** (`.mp4` + `.gif` preview embedded at the top of `README.md`) |
 
 ---
@@ -42,7 +42,7 @@ flowchart LR
     Worker -->|"Publish live step events"| Redis
     Worker -->|"Embeddings & L1 similarity"| LocalML["PyTorch\nsentence-transformers"]
     Worker -->|"Structured generation & L2 judge"| LLM["PydanticAI Model Factory\n(OpenAI / Anthropic / Gemini / Ollama)"]
-    API & Worker -->|"Policy docs / Eval reports (S3)\nMaster key (Secrets Manager)\nHITL & Block alerts (SNS)"| LocalStack["LocalStack AWS (Terraform IaC)\nS3 · Secrets Manager · SNS -> SQS/DLQ -> Lambda -> CloudWatch"]
+    API & Worker -->|"Policy docs / Eval reports (S3)\nMaster key (Secrets Manager)\nHITL & Block alerts (SNS)"| AWSEmulator["aws/aws-emulator (Terraform IaC)\nS3 · Secrets Manager · SNS -> SQS/DLQ -> Lambda -> CloudWatch"]
 ```
 
 ### LangGraph Governance State Machine
@@ -70,10 +70,10 @@ flowchart TD
 
 ### Repository Layout (`/Users/ahmed.ebid/Documents/projects/saddle`)
 - `pyproject.toml` — `uv` dependencies, `ruff` & `pytest` configuration
-- `compose.yml` — `postgres` (`pgvector/pgvector:pg17`), `redis`, optional `ollama` (`profiles: [ai]`), optional `localstack` (`profiles: [aws]`), and later `api` + `worker`
-- `.env.example` — config template (DB, Redis, app encryption secret, LocalStack AWS toggle, default LLM provider/Ollama)
+- `compose.yml` — `postgres` (`pgvector/pgvector:pg17`), `redis`, optional `ollama` (`profiles: [ai]`), optional `aws-emulator` (`profiles: [aws]`), and later `api` + `worker`
+- `.env.example` — config template (DB, Redis, app encryption secret, AWS emulator toggle/endpoint, default LLM provider/Ollama)
 - `alembic/` — async SQLAlchemy migrations
-- `infra/terraform/` — Terraform IaC provisioning LocalStack AWS resources (`S3`, `Secrets Manager`, `SNS`, `SQS + DLQ`, `IAM`, `Lambda`, `CloudWatch`)
+- `infra/terraform/` — Terraform IaC provisioning local AWS resources on `aws/aws-emulator` (`S3`, `Secrets Manager`, `SNS`, `SQS + DLQ`, `IAM`, `Lambda`, `CloudWatch`)
 - `lambdas/audit_archiver/` — Python AWS Lambda triggered by SQS to archive governance alerts to S3 and log to CloudWatch
 - `seed/` — sample policy Markdown docs (`support/`, `eng-ops/`) and golden eval dataset (`evals/golden_dataset.json`)
 - `scripts/demo.py` — reproducible end-to-end demo script used to record the 60–90s demo video
@@ -86,7 +86,7 @@ flowchart TD
   - `repositories/` — SQLAlchemy persistence layer (`providers`, `runs`, `policies`)
   - `services/` — business rules & use cases (`health`, `providers`, `runs`, `policies`)
   - `api/` — thin HTTP layer (`router.py`, `dependencies.py`, `exception_handlers.py`, `routes/`)
-  - `infra/` — external infrastructure adapters (`aws.py` for LocalStack/AWS S3, Secrets Manager, SNS via `boto3`)
+  - `infra/` — external infrastructure adapters (`aws.py` for `aws/aws-emulator`/AWS S3, Secrets Manager, SNS via `boto3`)
   - `llm/` — `PydanticAI` multi-provider model factory (OpenAI, Anthropic, Gemini, Ollama) + token/cost tracker
   - `rag/` — PyTorch `sentence-transformers` embedder, chunker, `pgvector` retriever, and policy conflict detector
   - `guardrails/` — Layer 1 (PII, injection similarity, policy thresholds) & Layer 2 (PydanticAI faithfulness/risk judge)
@@ -125,13 +125,13 @@ flowchart TD
 3. ✅ Implement `security.py` (Fernet encryption + key masking) and `provider_configs` CRUD endpoints (`POST / GET / DELETE /providers`).
 4. ✅ Build `governance_runs` & `run_events` models, race-safe idempotent `POST /runs` (`Idempotency-Key`), `GET /runs/{id}`, and refactor into SOLID layered architecture (`api/routes`, `schemas`, `services`, `repositories`, `exceptions`).
 
-### Phase 2: ARQ Worker, LangGraph State Machine, PydanticAI, HITL & LocalStack AWS
+### Phase 2: ARQ Worker, LangGraph State Machine, PydanticAI, HITL & Local AWS (`aws/aws-emulator`)
 5. Build the `PydanticAI` multi-provider model factory (OpenAI, Anthropic, Gemini, Ollama) with token/latency tracking and `.env`/DB config resolution.
 6. Set up the **ARQ** async worker (`worker/`) consuming queued runs from Redis and updating durable state in Postgres.
 7. Implement the **LangGraph** workflow (`Intake -> Draft -> Risk Judge -> Route`) backed by LangGraph's async Postgres Checkpointer so crashed runs resume from the last completed node.
 8. Add namespace-scoped agent tools (`lookup_order`, `issue_refund` for `support`; real `fetch_github_issue` via `httpx` + `toggle_feature_flag` for `eng-ops`).
 9. Add the **Human-in-the-Loop** `interrupt()` gate and `POST /runs/{id}/decision` (`approve`, `reject`, `revise` with `max_revisions` cap).
-10. Add **LocalStack AWS + Terraform IaC**: `localstack` service in `compose.yml` (`profiles: [aws]`), `infra/terraform/` provisioning `S3`, `Secrets Manager`, `SNS -> SQS (+DLQ) -> Python Lambda` (`lambdas/audit_archiver/`), `IAM`, and `CloudWatch Logs`, plus `src/saddle/infra/aws.py` (`boto3` adapter for Secrets Manager fallback + SNS alerts on `waiting_approval` / `blocked`).
+10. Add **`aws/aws-emulator` + Terraform IaC**: `aws-emulator` service in `compose.yml` (`profiles: [aws]`), `infra/terraform/` provisioning `S3`, `Secrets Manager`, `SNS -> SQS (+DLQ) -> Python Lambda` (`lambdas/audit_archiver/`), `IAM`, and `CloudWatch Logs`, plus `src/saddle/infra/aws.py` (`boto3` adapter for Secrets Manager fallback + SNS alerts on `waiting_approval` / `blocked`).
 
 ### Phase 3: SSE Streaming, Local PyTorch RAG, Policy Conflict Resolution & Hybrid Guardrails
 11. Implement `GET /runs/{id}/stream` (SSE) combining durable Postgres `run_events` replay (`Last-Event-ID`) with live Redis Pub/Sub events.
@@ -142,7 +142,7 @@ flowchart TD
 14. Write unit & async API/worker/graph integration tests with `pytest`, `pytest-asyncio`, and `httpx` (all LLM & AWS calls mocked so CI runs fast and free).
 15. Add structured JSON logging (with `run_id` correlation), per-run token/cost/latency metrics, and crash-recovery idempotency tests.
 16. Create the golden dataset (25–30 test cases) and offline **Eval Runner** (`LLM-as-a-Judge` faithfulness/compliance rubric + deterministic decision accuracy + Markdown/JSON scorecard archived to S3 when enabled).
-17. Finalize multi-service `compose.yml`, add `.github/workflows/ci.yml` (`ruff` + `pytest`), rewrite an expressive, visual `README.md` (with BYOK, Ollama, and LocalStack quickstarts), and build `scripts/demo.py` + record a **60–90s end-to-end demo video** (`.mp4` + `.gif` preview embedded at the top of `README.md`).
+17. Finalize multi-service `compose.yml`, add `.github/workflows/ci.yml` (`ruff` + `pytest`), rewrite an expressive, visual `README.md` (with BYOK, Ollama, and `aws/aws-emulator` quickstarts), and build `scripts/demo.py` + record a **60–90s end-to-end demo video** (`.mp4` + `.gif` preview embedded at the top of `README.md`).
 
 ---
 
@@ -157,6 +157,6 @@ flowchart TD
 - **Idempotency & Crash Recovery:** Send duplicate `POST /runs` with the same `Idempotency-Key` (verify single run created); kill the ARQ worker mid-run and restart it to confirm resumption from the Postgres checkpoint without lost events.
 - **HITL Flow:** Submit a high-value refund (`support`) or prod flag toggle (`eng-ops`), verify SSE pauses at `waiting_approval`, test `revise` (cycles back with feedback) and `approve`/`reject`.
 - **Policy Conflict Detection & Resolution:** Ingest a conflicting rule (e.g., refund limit \$100 vs existing \$50), verify `409 Conflict` with `conflict_pending`, and test `POST /policies/{id}/resolve` with `replace` (old policy becomes `superseded`), `ignore` (`rejected`), and `keep_both` (`active`).
-- **LocalStack AWS + Terraform Pipeline:** Run `docker compose --profile aws up -d` and `terraform apply` in `infra/terraform/`, trigger a blocked/HITL run, and verify the full `SNS -> SQS -> Lambda -> S3 + CloudWatch Logs` audit flow locally.
+- **Local AWS (`aws/aws-emulator`) + Terraform Pipeline:** Run `docker compose --profile aws up -d` and `terraform apply` in `infra/terraform/`, trigger a blocked/HITL run, and verify the full `SNS -> SQS -> Lambda -> S3 + CloudWatch Logs` audit flow locally.
 - **Guardrails & Local Ollama:** Verify Layer 1 blocks PII/prompt-injection in milliseconds without calling an LLM, and verify full end-to-end execution using the free local `ollama` Docker Compose profile.
 - **Offline Eval Suite & Demo:** Run `uv run python -m saddle.evals.run` against the golden dataset, inspect the generated scorecard, and verify `scripts/demo.py` + embedded demo preview in `README.md`.
