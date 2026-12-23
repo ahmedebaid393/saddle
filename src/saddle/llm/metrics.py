@@ -6,6 +6,7 @@ from typing import Any, Literal
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models import Model
+from pydantic_ai.settings import ModelSettings
 
 from saddle.schemas.providers import ProviderType
 
@@ -51,8 +52,71 @@ def _lookup_pricing(model: str) -> ModelPricing | None:
 
 # Conservative upper-bound fallback pricing for unrecognized cloud model IDs.
 CONSERVATIVE_UNKNOWN_CLOUD_PRICING = ModelPricing(input_per_1m_usd=5.00, output_per_1m_usd=25.00)
-ESTIMATED_BASE_INPUT_TOKENS_PER_CALL = 4_000
-ESTIMATED_MAX_OUTPUT_TOKENS_PER_CALL = 1_500
+
+# Runtime-enforced context truncation & output token limits (aligned with cost estimator).
+BASE_SYSTEM_OVERHEAD_TOKENS = 1_500
+MAX_POLICY_CONTEXT_CHARS = 12_000
+MAX_TOOL_DESCRIPTIONS_CHARS = 4_000
+MAX_REVIEWER_FEEDBACK_CHARS = 4_000
+MAX_DRAFT_CHARS_FOR_JUDGE = 8_000
+MAX_TOOL_RESULT_CHARS = 8_000
+DEFAULT_MAX_OUTPUT_TOKENS_PER_CALL = 1_500
+ESTIMATION_SAFETY_MARGIN = 1.25  # +25% buffer for tokenization variance & schema overhead
+
+PROVIDER_MAX_OUTPUT_TOKENS: dict[TrackedProvider, int] = {
+    "openai": 4_096,
+    "anthropic": 4_096,
+    "gemini": 8_192,
+    "ollama": 2_048,
+    "test": 1_500,
+}
+
+
+def resolve_max_output_tokens(
+    provider: TrackedProvider,
+    requested: int = DEFAULT_MAX_OUTPUT_TOKENS_PER_CALL,
+) -> int:
+    """Clamp requested output token limit to the provider's configured cap."""
+    cap = PROVIDER_MAX_OUTPUT_TOKENS.get(provider, DEFAULT_MAX_OUTPUT_TOKENS_PER_CALL)
+    return min(max(1, requested), cap)
+
+
+def truncate_text(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    suffix = "...[truncated]"
+    keep = max(0, max_chars - len(suffix))
+    return text[:keep] + suffix
+
+
+def truncate_json_items(items: list[dict[str, Any]], max_chars: int) -> list[dict[str, Any]]:
+    """Bound a list of dicts (retrieved policies, tool schemas, tool outputs) to `max_chars`."""
+    import json
+
+    bounded: list[dict[str, Any]] = []
+    used = 2  # JSON array brackets
+    for item in items:
+        encoded = json.dumps(item, ensure_ascii=False)
+        if used + len(encoded) <= max_chars:
+            bounded.append(item)
+            used += len(encoded) + 2
+            continue
+        remaining = max_chars - used - 64
+        if remaining <= 0:
+            break
+        trimmed: dict[str, Any] = {}
+        for k, v in item.items():
+            if isinstance(v, str) and len(v) > remaining:
+                trimmed[k] = truncate_text(v, remaining)
+            else:
+                trimmed[k] = v
+        trimmed_encoded = json.dumps(trimmed, ensure_ascii=False)
+        if len(trimmed_encoded) <= max_chars - used:
+            bounded.append(trimmed)
+        else:
+            bounded.append({"truncated": truncate_text(encoded, max(16, max_chars - used - 20))})
+        break
+    return bounded
 
 
 def estimate_max_run_cost_usd(
@@ -61,24 +125,56 @@ def estimate_max_run_cost_usd(
     model: str,
     max_revisions: int = 3,
     input_payload_bytes: int = 0,
+    policy_context_chars: int = MAX_POLICY_CONTEXT_CHARS,
+    tool_descriptions_chars: int = MAX_TOOL_DESCRIPTIONS_CHARS,
+    feedback_chars: int = MAX_REVIEWER_FEEDBACK_CHARS,
+    draft_chars_for_judge: int = MAX_DRAFT_CHARS_FOR_JUDGE,
+    max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS_PER_CALL,
+    safety_margin: float = ESTIMATION_SAFETY_MARGIN,
     default_floor_usd: float = 0.05,
 ) -> float:
-    """Compute a conservative server-side budget reservation estimate for a governance run.
+    """Compute a conservative server-side pre-run budget reservation estimate.
 
-    Never trusts caller-supplied cost hints. Scales with provider/model pricing,
-    maximum revision loops (2 LLM calls per draft+judge pass), and input size.
+    Aligned with runtime-enforced prompt truncation caps (`MAX_POLICY_CONTEXT_CHARS`,
+    `MAX_TOOL_DESCRIPTIONS_CHARS`, `MAX_REVIEWER_FEEDBACK_CHARS`, `MAX_DRAFT_CHARS_FOR_JUDGE`)
+    and `ModelSettings(max_tokens=...)`, plus a 25% safety margin (`ESTIMATION_SAFETY_MARGIN`).
+
+    Note: This is a conservative pre-run estimate rather than a hard billing guarantee
+    (provider-side retries, hidden reasoning tokens, or vendor price changes can exceed
+    estimates), so post-run `reconcile_run()` always records actual provider usage.
     """
     floor = round(max(default_floor_usd, 0.0), 6)
     if provider in ("ollama", "test"):
         return floor
 
     pricing = _lookup_pricing(model) or CONSERVATIVE_UNKNOWN_CLOUD_PRICING
-    worst_case_calls = 2 * (1 + max(0, max_revisions))
-    est_input_tokens = ESTIMATED_BASE_INPUT_TOKENS_PER_CALL + max(0, input_payload_bytes) // 3
-    per_call_usd = (est_input_tokens / 1_000_000) * pricing.input_per_1m_usd + (
-        ESTIMATED_MAX_OUTPUT_TOKENS_PER_CALL / 1_000_000
+    passes = 1 + max(0, max_revisions)
+    capped_output = resolve_max_output_tokens(provider, max_output_tokens)
+
+    # Conservative ~3 chars/token conversion across enforced context slices
+    payload_tokens = max(0, input_payload_bytes) // 3
+    policy_tokens = max(0, policy_context_chars) // 3
+    tools_tokens = max(0, tool_descriptions_chars) // 3
+    feedback_tokens = max(0, feedback_chars) // 3
+    judge_draft_tokens = max(0, draft_chars_for_judge) // 3
+
+    draft_in_tokens = (
+        BASE_SYSTEM_OVERHEAD_TOKENS
+        + payload_tokens
+        + policy_tokens
+        + tools_tokens
+        + feedback_tokens
+    )
+    judge_in_tokens = (
+        BASE_SYSTEM_OVERHEAD_TOKENS + payload_tokens + policy_tokens + judge_draft_tokens
+    )
+
+    total_in_tokens = passes * (draft_in_tokens + judge_in_tokens)
+    total_out_tokens = passes * 2 * capped_output
+    raw_cost = (total_in_tokens / 1_000_000) * pricing.input_per_1m_usd + (
+        total_out_tokens / 1_000_000
     ) * pricing.output_per_1m_usd
-    computed = round(worst_case_calls * per_call_usd, 6)
+    computed = round(raw_cost * max(1.0, safety_margin), 6)
     return max(computed, floor)
 
 
@@ -165,14 +261,21 @@ async def run_agent_tracked[T](
     model: Model | None = None,
     deps: Any = None,
     message_history: Sequence[ModelMessage] | None = None,
+    max_output_tokens: int | None = DEFAULT_MAX_OUTPUT_TOKENS_PER_CALL,
 ) -> LLMExecutionResult[T]:
-    """Execute a PydanticAI agent call and capture normalized usage, cost, and latency metrics."""
+    """Execute a PydanticAI agent call with enforced max_tokens and normalized usage tracking."""
+    model_settings: ModelSettings | None = None
+    if max_output_tokens is not None:
+        model_settings = ModelSettings(
+            max_tokens=resolve_max_output_tokens(provider, max_output_tokens)
+        )
     started_at = time.perf_counter()
     result = await agent.run(
         user_prompt,
         model=model,
         deps=deps,
         message_history=message_history,
+        model_settings=model_settings,
     )
     latency_ms = max(0, int((time.perf_counter() - started_at) * 1000))
 

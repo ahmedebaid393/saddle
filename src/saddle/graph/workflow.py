@@ -12,7 +12,18 @@ from pydantic_ai.models import Model
 
 from saddle.graph.state import DraftPlan, GovernanceState, RiskAssessment
 from saddle.llm.factory import structured_output_for_model
-from saddle.llm.metrics import TrackedProvider, run_agent_tracked
+from saddle.llm.metrics import (
+    DEFAULT_MAX_OUTPUT_TOKENS_PER_CALL,
+    MAX_DRAFT_CHARS_FOR_JUDGE,
+    MAX_POLICY_CONTEXT_CHARS,
+    MAX_REVIEWER_FEEDBACK_CHARS,
+    MAX_TOOL_DESCRIPTIONS_CHARS,
+    MAX_TOOL_RESULT_CHARS,
+    TrackedProvider,
+    run_agent_tracked,
+    truncate_json_items,
+    truncate_text,
+)
 
 
 class EventEmitterHook(Protocol):
@@ -204,11 +215,16 @@ def build_governance_graph(
             payload={"revision_count": state.get("revision_count", 0)},
         )
         tool_descriptions = (
-            deps.tool_executor.describe_tools(state["namespace"])
+            truncate_json_items(
+                deps.tool_executor.describe_tools(state["namespace"]),
+                MAX_TOOL_DESCRIPTIONS_CHARS,
+            )
             if deps.tool_executor is not None
             else []
         )
-        policies = state.get("retrieved_policies", [])
+        policies = truncate_json_items(
+            state.get("retrieved_policies", []), MAX_POLICY_CONTEXT_CHARS
+        )
         feedback = state.get("reviewer_feedback")
 
         prompt_parts = [
@@ -223,7 +239,10 @@ def build_governance_graph(
                 f"Available tools: {json.dumps(tool_descriptions, ensure_ascii=False)}"
             )
         if feedback:
-            prompt_parts.append(f"Human reviewer revision feedback: {feedback}")
+            prompt_parts.append(
+                "Human reviewer revision feedback: "
+                f"{truncate_text(feedback, MAX_REVIEWER_FEEDBACK_CHARS)}"
+            )
 
         draft_agent: Agent[None, DraftPlan] = Agent(
             model=deps.draft_model,
@@ -239,6 +258,7 @@ def build_governance_graph(
             "\n\n".join(prompt_parts),
             provider=deps.provider_label,
             model_name=deps.model_name,
+            max_output_tokens=DEFAULT_MAX_OUTPUT_TOKENS_PER_CALL,
         )
 
         metrics = list(state.get("metrics", []))
@@ -282,13 +302,17 @@ def build_governance_graph(
                     state.get("retrieved_policies", []),
                 )
 
+        bounded_policies = truncate_json_items(
+            state.get("retrieved_policies", []), MAX_POLICY_CONTEXT_CHARS
+        )
+        bounded_draft = truncate_text(state.get("draft_response", ""), MAX_DRAFT_CHARS_FOR_JUDGE)
         judge_prompt = json.dumps(
             {
                 "tenant_id": tenant_id,
                 "namespace": state["namespace"],
                 "input_payload": state.get("input_payload", {}),
-                "retrieved_policies": state.get("retrieved_policies", []),
-                "draft_response": state.get("draft_response", ""),
+                "retrieved_policies": bounded_policies,
+                "draft_response": bounded_draft,
                 "proposed_tool_calls": state.get("proposed_tool_calls", []),
                 "l1_output_signals": l1_eval,
             },
@@ -314,6 +338,7 @@ def build_governance_graph(
             judge_prompt,
             provider=deps.provider_label,
             model_name=deps.model_name,
+            max_output_tokens=DEFAULT_MAX_OUTPUT_TOKENS_PER_CALL,
         )
 
         assessment = execution.output
@@ -438,7 +463,8 @@ def build_governance_graph(
         proposed = state.get("proposed_tool_calls", [])
         advisory_mode = state.get("input_payload", {}).get("_execution_mode") == "advisory"
         if proposed and not advisory_mode and deps.tool_executor is not None:
-            tool_results = await deps.tool_executor.execute_tools(state["namespace"], proposed)
+            raw_tool_results = await deps.tool_executor.execute_tools(state["namespace"], proposed)
+            tool_results = truncate_json_items(raw_tool_results, MAX_TOOL_RESULT_CHARS)
 
         final_output = {
             "tenant_id": state.get("tenant_id", "default"),
