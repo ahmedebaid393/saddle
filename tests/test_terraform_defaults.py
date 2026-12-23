@@ -46,3 +46,25 @@ def test_terraform_safe_deletion_defaults_and_production_prevent_destroy() -> No
     # Native Terraform validation test suite covers unsafe production overrides
     assert "rejects_force_destroy_in_production" in tf_test
     assert "rejects_zero_recovery_window_in_production" in tf_test
+
+
+def test_terraform_moved_blocks_cover_every_pipeline_module_resource() -> None:
+    module_hcl = (TERRAFORM_DIR / "modules" / "saddle_pipeline" / "main.tf").read_text(
+        encoding="utf-8"
+    )
+    moved_hcl = (TERRAFORM_DIR / "moved.tf").read_text(encoding="utf-8")
+
+    module_resources = re.findall(r'^resource\s+"([^"]+)"\s+"([^"]+)"\s*\{', module_hcl, re.M)
+    assert len(module_resources) == 12
+
+    moved_pairs = set(
+        re.findall(
+            r"moved\s*\{\s*from\s*=\s*([^\s]+)\s+to\s*=\s*([^\s]+)\s*\}",
+            moved_hcl,
+            re.S,
+        )
+    )
+    for res_type, res_name in module_resources:
+        src = f"{res_type}.{res_name}"
+        dst = f"module.pipeline.{res_type}.{res_name}"
+        assert (src, dst) in moved_pairs, f"Missing moved block: {src} -> {dst}"

@@ -50,6 +50,41 @@ Saddle accepts comma-separated Fernet keys in `ENCRYPTION_KEY`:
   - Uses ephemeral `force_destroy = true` / `recovery_window_in_days = 0` without `prevent_destroy` for disposable local testing, and enforces a variable validation rejecting any non-local AWS endpoint (`localhost`/`127.0.0.1`/`aws-emulator` only).
 - Both roots are validated in CI via `terraform init -backend=false && terraform validate && terraform test`.
 
+### Terraform State Migration (Upgrading Pre-`59e9f72` Deployments)
+Commit `59e9f72` extracted 12 stateless audit-pipeline resources from the root module into `module.pipeline` (`infra/terraform/modules/saddle_pipeline/`), while keeping `aws_s3_bucket.artifacts` and `aws_secretsmanager_secret.master_encryption_key` at their original root addresses.
+
+`infra/terraform/moved.tf` declares `moved` blocks for all 12 refactored resources (`aws_s3_bucket_versioning.artifacts`, `aws_secretsmanager_secret_version.master_encryption_key`, `aws_sns_topic.governance_alerts`, `aws_sqs_queue.audit_alerts_dlq`, `aws_sqs_queue.audit_alerts`, `aws_sqs_queue_policy.allow_sns`, `aws_sns_topic_subscription.alerts_to_sqs`, `aws_iam_role.audit_archiver_lambda`, `aws_iam_role_policy.audit_archiver_lambda`, `aws_cloudwatch_log_group.audit_archiver`, `aws_lambda_function.audit_archiver`, and `aws_lambda_event_source_mapping.sqs_trigger`) so existing infrastructure is preserved in-place with zero downtime.
+
+**Procedure for existing deployments:**
+1. **Back up the current state before making any changes:**
+   ```bash
+   cd infra/terraform
+   terraform state pull > "terraform.state.pre-module-migration.$(date -u +%Y%m%dT%H%M%SZ).json"
+   ```
+2. **Initialize the new child module and validate configuration:**
+   ```bash
+   terraform init
+   terraform validate
+   ```
+3. **Generate and inspect the migration plan:**
+   ```bash
+   terraform plan -out=migration.tfplan
+   ```
+   - Verify the plan reports all 12 resources **`has moved to module.pipeline.<resource>`**.
+   - Confirm **`0 to add, 0 to change, 0 to destroy`** (if any resource shows `destroy` or `replace`, stop and investigate before applying).
+4. **Apply the state-only migration plan:**
+   ```bash
+   terraform apply migration.tfplan
+   rm -f migration.tfplan
+   ```
+5. **Verify post-migration state and zero drift:**
+   ```bash
+   terraform state list
+   terraform plan -detailed-exitcode   # must exit 0 (No changes)
+   ```
+
+> **Retention & Rollback:** Keep `infra/terraform/moved.tf` committed until every environment has applied the migration. If an unexpected plan appears before apply, discard `migration.tfplan` without touching live infrastructure; if a state rollback is ever required, restore the backup taken in Step 1 via `terraform state push` on the prior commit.
+
 ## 6. Load Testing & Live-Model Evaluations
 Run the repeatable load-test harness against a running instance. It validates expected HTTP status codes (failing with exit code `1` on any unexpected 4xx/5xx, transport error, or invalid JSON payload):
 ```bash
