@@ -85,7 +85,7 @@ jobs:
           echo "::add-mask::$KEY"
           echo "ENCRYPTION_KEY=$KEY" >> "$GITHUB_ENV"
 
-      - name: Run live-model evaluation suite (42 golden cases)
+      - name: Run live-model evaluation suite (56 golden cases)
         if: steps.check-key.outputs.enabled == 'true'
         env:
           DEFAULT_LLM_PROVIDER: ${{ inputs.provider || 'openai' }}

@@ -44,7 +44,7 @@ from saddle.rag import (
 )
 from saddle.tools import create_default_tool_registry
 
-DATASET_VERSION = "2.0.0"
+DATASET_VERSION = "2.1.0"
 PROMPT_VERSION = "v1"
 
 
@@ -324,10 +324,19 @@ async def run_offline_evals(
     seed_dir: Path,
     output_dir: Path,
     mock: bool = False,
+    provider_override: str | None = None,
+    model_override: str | None = None,
     settings: Settings | None = None,
     aws_adapter: AWSClientAdapter | None = None,
 ) -> tuple[EvalReport, Path, Path]:
     cfg = settings or get_settings()
+    if provider_override or model_override:
+        updates: dict[str, Any] = {}
+        if provider_override:
+            updates["default_llm_provider"] = provider_override
+        if model_override:
+            updates["default_llm_model"] = model_override
+        cfg = cfg.model_copy(update=updates)
     aws = aws_adapter or AWSClientAdapter(cfg)
     cases = load_golden_dataset(dataset_path)
     dataset_sha = await asyncio.to_thread(compute_sha256_file, dataset_path)
@@ -433,6 +442,7 @@ async def run_offline_evals(
         results.append(
             EvalCaseResult(
                 case_id=case.id,
+                tenant_id=case.tenant_id,
                 namespace=case.namespace,
                 category=case.category,
                 expected_verdict=case.expected_verdict,

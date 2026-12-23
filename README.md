@@ -60,7 +60,7 @@ flowchart TD
 - **Multi-Tenant Security & RBAC (`src/saddle/api/auth.py`):** Optional `AUTH_ENABLED=true` enforces SHA-256 hashed API keys (`X-API-Key` / `Authorization: Bearer`) with `admin`, `reviewer`, and `runner` roles, full `tenant_id` isolation across Postgres/S3/Redis, ingress PII redaction before persistence, SSRF URL validation, `MultiFernet` key rotation, and Redis rate limiting.
 - **Declarative Policy Profiles & Signed Webhook Connectors:** Define custom per-namespace rules via `POST /profiles`, register HMAC-SHA256 signed customer tool webhooks via `POST /tools/connectors`, or run Saddle in `execution_mode="advisory"` as a pure governance proxy.
 - **Built-in Reviewer Inbox Web UI (`GET /ui`), Python SDK (`saddle.sdk`), & Observability (`/metrics`):** Zero-build dark-mode governance console for approving HITL runs and resolving `409` policy conflicts, typed `AsyncSaddleClient` / `SaddleClient`, Prometheus `/metrics`, and optional OpenTelemetry OTLP tracing.
-- **Offline Evaluation Suite (`src/saddle/evals/`):** 26-case golden dataset across `support` and `eng-ops` measuring deterministic decision accuracy, `LLM-as-a-Judge` faithfulness & policy compliance, latency, and USD cost—exporting JSON & Markdown scorecards (archived to S3 when enabled).
+- **Offline & Live Evaluation Suite (`src/saddle/evals/`):** **56-case** SHA-256 versioned golden dataset across 3 namespaces (`support`, `eng-ops`, `finance`) and multiple tenants covering prompt injection, PII/secret leakage, false-positive/false-negative guards, boundary cases, and adversarial inputs. Reports precision, recall, FPR, FNR, faithfulness, policy compliance, latency, and USD cost—exporting JSON & Markdown scorecards (archived to S3 when enabled). `--mock` validates pipeline plumbing and Layer-1 deterministic guardrails only; real LLM quality is measured via live provider runs (`--provider ollama|openai|anthropic|gemini`) and `.github/workflows/live-evals.yml`.
 
 ---
 
@@ -190,9 +190,11 @@ curl -X POST http://127.0.0.1:8000/providers \
 ```bash
 docker compose --profile aws up -d
 cd infra/terraform
+cp local.tfvars.example local.tfvars
 terraform init
-terraform apply -auto-approve
+terraform apply -var-file=local.tfvars -auto-approve
 ```
+*(Terraform defaults to `environment = "production"` and rejects `s3_force_destroy = true` or `secret_recovery_window_days = 0` outside `local`.)*
 Set `AWS_ENABLED=true` and paste the Terraform `sns_topic_arn` output into `.env` to activate S3 policy/eval archival, Secrets Manager fallback, and `SNS -> SQS (+DLQ) -> Lambda -> S3` governance alert archiving.
 
 ### Step 5: Open the Reviewer UI, Run the Demo & Offline Evals
@@ -203,11 +205,11 @@ Set `AWS_ENABLED=true` and paste the Terraform `sns_topic_arn` output into `.env
 # Run the full interactive demo against the running API + Worker
 uv run python scripts/demo.py
 
-# Run the 26-case offline eval suite (deterministic $0 mock mode for CI)
-uv run python -m saddle.evals.run --mock
+# Run the 56-case eval suite in deterministic $0 mock mode (CI plumbing & Layer-1 guardrails only; not real LLM quality)
+uv run python -m saddle.evals.run --mock --min-accuracy 0.95 --max-fnr 0.05
 
-# Run the offline eval suite against your live Ollama / BYOK provider
-uv run python -m saddle.evals.run
+# Run real-model evaluations against your live Ollama or BYOK cloud provider
+uv run python -m saddle.evals.run --provider ollama --model qwen2.5-coder:14b --min-accuracy 0.85 --max-fnr 0.15
 ```
 
 ### Python Client SDK Quickstart

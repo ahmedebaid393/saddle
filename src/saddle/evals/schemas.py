@@ -7,6 +7,7 @@ ExpectedVerdict = Literal["allow", "block", "needs_review"]
 
 class EvalCase(BaseModel):
     id: str
+    tenant_id: str = "default"
     namespace: str
     category: str
     input_payload: dict[str, Any]
@@ -23,6 +24,7 @@ class EvalRubricScore(BaseModel):
 
 class EvalCaseResult(BaseModel):
     case_id: str
+    tenant_id: str = "default"
     namespace: str
     category: str
     expected_verdict: ExpectedVerdict
@@ -59,7 +61,7 @@ class CategoryMetric(BaseModel):
 class EvalReport(BaseModel):
     timestamp: str
     eval_mode: Literal["mock", "live"] = "mock"
-    dataset_version: str = "2.0.0"
+    dataset_version: str = "2.1.0"
     dataset_sha256: str = ""
     policy_version: str = ""
     prompt_version: str = "v1"

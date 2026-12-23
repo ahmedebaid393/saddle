@@ -32,6 +32,17 @@ def _parse_args() -> argparse.Namespace:
         help="Run with deterministic $0 mock models (CI plumbing smoke mode, not model quality)",
     )
     parser.add_argument(
+        "--provider",
+        choices=["ollama", "openai", "anthropic", "gemini"],
+        default=None,
+        help="Override LLM provider for live-model evaluations",
+    )
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="Override LLM model ID for live-model evaluations",
+    )
+    parser.add_argument(
         "--min-accuracy",
         type=float,
         default=0.0,
@@ -53,6 +64,8 @@ async def _main() -> int:
         seed_dir=args.seed_dir,
         output_dir=args.output_dir,
         mock=args.mock,
+        provider_override=args.provider,
+        model_override=args.model,
     )
     print(render_markdown_scorecard(report))
     print(f"Saved JSON report to: {json_path}")

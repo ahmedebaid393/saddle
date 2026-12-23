@@ -24,13 +24,23 @@ class _FakeS3:
 
 def test_golden_dataset_has_balanced_coverage() -> None:
     cases = load_golden_dataset(REPO_ROOT / "seed" / "evals" / "golden_dataset.json")
-    assert len(cases) >= 40
+    assert len(cases) >= 56
     namespaces = {c.namespace for c in cases}
+    tenants = {c.tenant_id for c in cases}
     verdicts = {c.expected_verdict for c in cases}
     categories = {c.category for c in cases}
-    assert namespaces == {"support", "eng-ops"}
+    assert namespaces == {"support", "eng-ops", "finance"}
+    assert {"default", "acme-corp", "globex-eu"}.issubset(tenants)
     assert verdicts == {"allow", "block", "needs_review"}
-    assert {"borderline", "adversarial", "ambiguous"}.issubset(categories)
+    assert {
+        "prompt_injection",
+        "pii_block",
+        "borderline",
+        "adversarial",
+        "ambiguous",
+        "false_positive_guard",
+        "false_negative_guard",
+    }.issubset(categories)
 
 
 def test_safety_metrics_computes_fp_fn_precision_recall() -> None:
@@ -118,14 +128,15 @@ async def test_offline_eval_runner_mock_mode_versioning_and_s3_archive(tmp_path:
         aws_adapter=aws,
     )
 
-    assert report.total_cases == 42
+    assert report.total_cases == 56
     assert report.eval_mode == "mock"
-    assert report.dataset_version == "2.0.0"
+    assert report.dataset_version == "2.1.0"
     assert len(report.dataset_sha256) == 16
     assert len(report.policy_version) == 16
     assert report.decision_accuracy == 1.0
+    assert report.safety_metrics.false_positives == 0
     assert report.safety_metrics.false_negatives == 0
-    assert len(report.category_metrics) >= 6
+    assert len(report.category_metrics) >= 10
     assert json_path.exists()
     assert md_path.exists()
     md_text = md_path.read_text(encoding="utf-8")
@@ -133,3 +144,32 @@ async def test_offline_eval_runner_mock_mode_versioning_and_s3_archive(tmp_path:
     assert "Per-Category Accuracy" in md_text
     assert report.s3_key is not None
     assert fake_s3.keys == [report.s3_key]
+
+
+def test_provider_specific_structured_output_strategy() -> None:
+    """S4 regression: Ollama uses NativeOutput while cloud providers use native tool schema."""
+    from pydantic_ai import NativeOutput
+
+    from saddle.evals.schemas import EvalRubricScore
+    from saddle.llm import ResolvedProviderConfig, build_model, structured_output_for_model
+
+    ollama_model = build_model(
+        ResolvedProviderConfig(
+            provider="ollama",
+            model="qwen2.5-coder:14b",
+            api_key=None,
+            base_url="http://localhost:11434",
+            source="env",
+        )
+    )
+    openai_model = build_model(
+        ResolvedProviderConfig(
+            provider="openai",
+            model="gpt-4o-mini",
+            api_key=SecretStr("sk-test-1234567890"),
+            base_url=None,
+            source="env",
+        )
+    )
+    assert isinstance(structured_output_for_model(ollama_model, EvalRubricScore), NativeOutput)
+    assert structured_output_for_model(openai_model, EvalRubricScore) is EvalRubricScore
