@@ -40,6 +40,7 @@ class Settings(BaseSettings):
     aws_s3_bucket: str = "saddle-artifacts"
     aws_sns_topic_arn: str | None = None
     aws_encryption_secret_name: str | None = None
+    otel_exporter_otlp_endpoint: str | None = None
 
 
 @lru_cache

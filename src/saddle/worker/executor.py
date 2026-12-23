@@ -29,6 +29,7 @@ from saddle.llm import (
 from saddle.llm.metrics import TrackedProvider
 from saddle.llm.resolver import ProviderConfigStore
 from saddle.logging import bind_run_id
+from saddle.observability import record_run_metrics
 from saddle.tools import create_default_tool_registry
 from saddle.worker.events import RunEventPublisher
 
@@ -179,6 +180,14 @@ class LangGraphRunExecutor:
                 estimated_cost_usd=accumulator.estimated_cost_usd,
                 latency_ms=accumulator.latency_ms,
             )
+            record_run_metrics(
+                namespace=namespace,
+                status="waiting_approval",
+                verdict="needs_review",
+                input_tokens=accumulator.input_tokens,
+                output_tokens=accumulator.output_tokens,
+                cost_usd=accumulator.estimated_cost_usd,
+            )
             await self._publisher.emit(
                 run_id,
                 event_type="run.waiting_approval",
@@ -217,6 +226,14 @@ class LangGraphRunExecutor:
             token_usage=accumulator.to_token_usage_dict(),
             estimated_cost_usd=accumulator.estimated_cost_usd,
             latency_ms=accumulator.latency_ms,
+        )
+        record_run_metrics(
+            namespace=namespace,
+            status=final_status,
+            verdict=verdict,
+            input_tokens=accumulator.input_tokens,
+            output_tokens=accumulator.output_tokens,
+            cost_usd=accumulator.estimated_cost_usd,
         )
         if final_status in ("completed", "blocked"):
             await self._publisher.emit(

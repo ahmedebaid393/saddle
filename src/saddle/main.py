@@ -9,6 +9,7 @@ from saddle.api.router import api_router
 from saddle.config import get_settings
 from saddle.infra.aws import AWSClientAdapter
 from saddle.logging import configure_logging
+from saddle.observability import register_observability
 from saddle.worker.queue import ArqJobQueue
 
 
@@ -38,6 +39,7 @@ def create_app() -> FastAPI:
     app = FastAPI(title=settings.app_name, debug=settings.debug, lifespan=lifespan)
 
     register_exception_handlers(app)
+    register_observability(app, otlp_endpoint=settings.otel_exporter_otlp_endpoint)
     app.include_router(api_router)
 
     return app
