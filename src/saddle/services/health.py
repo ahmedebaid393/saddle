@@ -7,9 +7,16 @@ from saddle.schemas.health import DependencyStatus, HealthResponse, OverallHealt
 
 
 class HealthService:
-    def __init__(self, db: AsyncSession, settings: Settings) -> None:
+    def __init__(
+        self,
+        db: AsyncSession,
+        settings: Settings,
+        *,
+        redis_client: redis.Redis | None = None,
+    ) -> None:
         self._db = db
         self._settings = settings
+        self._redis_client = redis_client
 
     async def check_db(self) -> DependencyStatus:
         try:
@@ -19,16 +26,23 @@ class HealthService:
             return "error"
 
     async def check_redis(self) -> DependencyStatus:
-        redis_client: redis.Redis | None = None
+        if self._redis_client is not None:
+            try:
+                await self._redis_client.ping()
+                return "ok"
+            except Exception:
+                return "error"
+
+        ephemeral: redis.Redis | None = None
         try:
-            redis_client = redis.from_url(self._settings.redis_url)
-            await redis_client.ping()
+            ephemeral = redis.from_url(self._settings.redis_url)
+            await ephemeral.ping()
             return "ok"
         except Exception:
             return "error"
         finally:
-            if redis_client is not None:
-                await redis_client.aclose()
+            if ephemeral is not None:
+                await ephemeral.aclose()
 
     async def check_health(self) -> HealthResponse:
         db_status = await self.check_db()

@@ -12,6 +12,7 @@ from saddle.schemas.runs import (
     RunEventResponse,
     RunResponse,
 )
+from saddle.security import sanitize_payload_pii
 from saddle.worker.queue import JobQueue
 
 
@@ -43,18 +44,28 @@ class RunService:
             if provider is None:
                 raise NotFoundError("Provider config not found")
 
+        sanitized_payload, ingress_pii_flags = sanitize_payload_pii(payload.input_payload)
+        if ingress_pii_flags and isinstance(sanitized_payload, dict):
+            sanitized_payload = {
+                **sanitized_payload,
+                "_ingress_pii_flags": ingress_pii_flags,
+            }
+
         run = GovernanceRun(
             idempotency_key=idempotency_key,
             namespace=payload.namespace,
             provider_config_id=payload.provider_config_id,
-            input_payload=payload.input_payload,
+            input_payload=sanitized_payload,
             status="queued",
         )
         try:
             created = await self._run_repo.create_with_event(
                 run,
                 event_type="run.queued",
-                event_payload={"namespace": payload.namespace},
+                event_payload={
+                    "namespace": payload.namespace,
+                    "pii_redacted_at_ingress": ingress_pii_flags,
+                },
             )
         except ConflictError:
             if idempotency_key is not None:
@@ -86,7 +97,8 @@ class RunService:
         run_id: uuid.UUID,
         payload: HumanDecisionCreate,
     ) -> HumanDecisionResponse:
-        run = await self._run_repo.get_by_id(run_id)
+        getter = getattr(self._run_repo, "get_by_id_for_update", self._run_repo.get_by_id)
+        run = await getter(run_id)
         if run is None:
             raise NotFoundError("Governance run not found")
 

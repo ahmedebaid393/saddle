@@ -16,6 +16,10 @@ class RunRepository:
     async def get_by_id(self, run_id: uuid.UUID) -> GovernanceRun | None:
         return await self._db.get(GovernanceRun, run_id)
 
+    async def get_by_id_for_update(self, run_id: uuid.UUID) -> GovernanceRun | None:
+        stmt = select(GovernanceRun).where(GovernanceRun.id == run_id).with_for_update()
+        return await self._db.scalar(stmt)
+
     async def get_by_idempotency_key(self, idempotency_key: str) -> GovernanceRun | None:
         stmt = select(GovernanceRun).where(GovernanceRun.idempotency_key == idempotency_key)
         return await self._db.scalar(stmt)

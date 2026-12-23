@@ -106,19 +106,14 @@ class RunStreamService:
         async with self._subscriber.subscribe(channel) as live_messages:
             replayed = await self._run_reader.list_events_after(run_id, after_id=last_event_id)
             last_sent_id = last_event_id
-            reached_terminal = False
 
             for event in replayed:
                 serialized = serialize_run_event(event)
                 last_sent_id = max(last_sent_id, int(event.id))
                 yield format_sse_frame(serialized)
-                if event.event_type in TERMINAL_EVENT_TYPES:
-                    reached_terminal = True
 
-            if reached_terminal:
-                return
-
-            # Re-check run status in case it transitioned right before subscription completed
+            # Re-check run status after replay: only close if the run is currently paused/done
+            # (historical waiting_approval from Pass 1 must not close a resumed Pass 2 stream).
             refreshed = await self._run_reader.get_by_id(run_id)
             if refreshed is not None and refreshed.status in TERMINAL_RUN_STATUSES:
                 tail = await self._run_reader.list_events_after(run_id, after_id=last_sent_id)

@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import uuid
 from contextlib import AsyncExitStack
@@ -10,6 +11,7 @@ from saddle.config import get_settings
 from saddle.db.session import async_session_factory
 from saddle.graph.checkpointer import postgres_checkpointer
 from saddle.guardrails import Layer1InputGuardrail, Layer1OutputGuardrail
+from saddle.infra.aws import AWSClientAdapter
 from saddle.logging import configure_logging
 from saddle.rag import PgVectorPolicyRetriever, get_default_embedder
 from saddle.repositories.policies import PolicyRepository
@@ -29,13 +31,27 @@ async def startup(ctx: dict[str, Any]) -> None:
         postgres_checkpointer(settings.database_url)
     )
     redis_client = Redis.from_url(settings.redis_url, decode_responses=True)
+    aws = AWSClientAdapter(settings)
+    encryption_key = await aws.get_encryption_key_with_fallback(
+        settings.encryption_key.get_secret_value()
+    )
+
+    embedder = get_default_embedder()
+    input_guardrail = Layer1InputGuardrail(embedder=embedder)
+    output_guardrail = Layer1OutputGuardrail(embedder=embedder)
+    # Pre-warm embedder & prompt-injection exemplar vectors once off the event loop
+    await asyncio.to_thread(input_guardrail.warmup)
 
     ctx["settings"] = settings
+    ctx["encryption_key"] = encryption_key
     ctx["session_factory"] = async_session_factory
     ctx["redis_pubsub"] = redis_client
     ctx["checkpointer"] = checkpointer
+    ctx["embedder"] = embedder
+    ctx["input_guardrail"] = input_guardrail
+    ctx["output_guardrail"] = output_guardrail
     ctx["exit_stack"] = exit_stack
-    logger.info("Saddle ARQ worker started with LangGraph Postgres checkpointer")
+    logger.info("Saddle ARQ worker started with pre-warmed guardrails & Postgres checkpointer")
 
 
 async def shutdown(ctx: dict[str, Any]) -> None:
@@ -61,10 +77,10 @@ async def execute_governance_run(ctx: dict[str, Any], run_id: str) -> dict[str, 
         provider_repo = ProviderRepository(session)
         policy_repo = PolicyRepository(session)
         publisher = RunEventPublisher(store=run_repo, bus=bus)
-        embedder = get_default_embedder()
+        embedder = ctx.get("embedder") or get_default_embedder()
         retriever = PgVectorPolicyRetriever(repo=policy_repo, embedder=embedder)
-        input_guardrail = Layer1InputGuardrail(embedder=embedder)
-        output_guardrail = Layer1OutputGuardrail(embedder=embedder)
+        input_guardrail = ctx.get("input_guardrail") or Layer1InputGuardrail(embedder=embedder)
+        output_guardrail = ctx.get("output_guardrail") or Layer1OutputGuardrail(embedder=embedder)
 
         executor_factory = ctx.get("executor_factory")
         if executor_factory is not None:
@@ -113,10 +129,10 @@ async def resume_governance_run(
             raise ValueError(f"HumanDecision {parsed_decision_id} not found")
 
         publisher = RunEventPublisher(store=run_repo, bus=bus)
-        embedder = get_default_embedder()
+        embedder = ctx.get("embedder") or get_default_embedder()
         retriever = PgVectorPolicyRetriever(repo=policy_repo, embedder=embedder)
-        input_guardrail = Layer1InputGuardrail(embedder=embedder)
-        output_guardrail = Layer1OutputGuardrail(embedder=embedder)
+        input_guardrail = ctx.get("input_guardrail") or Layer1InputGuardrail(embedder=embedder)
+        output_guardrail = ctx.get("output_guardrail") or Layer1OutputGuardrail(embedder=embedder)
         executor_factory = ctx.get("executor_factory")
         if executor_factory is not None:
             executor = executor_factory(

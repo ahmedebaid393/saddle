@@ -130,10 +130,15 @@ def build_governance_graph(
         sanitized = _extract_input_text(state.get("input_payload", {}))
 
         l1_blocked = False
-        l1_flags: list[str] = []
+        l1_flags: list[str] = list(state.get("input_payload", {}).get("_ingress_pii_flags", []))
         l1_reason: str | None = None
 
-        if deps.input_guardrail is not None:
+        if l1_flags:
+            l1_blocked = True
+            l1_reason = (
+                f"Sensitive PII/secrets detected and redacted at ingress ({', '.join(l1_flags)})"
+            )
+        elif deps.input_guardrail is not None:
             l1_blocked, l1_flags, l1_reason = await deps.input_guardrail.check_input(
                 state["namespace"], sanitized
             )

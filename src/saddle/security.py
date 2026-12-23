@@ -1,12 +1,37 @@
-from cryptography.fernet import Fernet
+import ipaddress
+from typing import Any
+from urllib.parse import urlparse
+
+from cryptography.fernet import Fernet, MultiFernet
+
+from saddle.exceptions import ConfigurationError
+
+_BLOCKED_HOSTS: frozenset[str] = frozenset(
+    {
+        "metadata.google.internal",
+        "metadata.goog",
+        "169.254.169.254",
+        "169.254.170.2",
+        "fd00:ec2::254",
+    }
+)
+
+
+def _build_fernet(key_spec: str) -> Fernet | MultiFernet:
+    keys = [k.strip() for k in key_spec.split(",") if k.strip()]
+    if not keys:
+        raise ConfigurationError("ENCRYPTION_KEY must contain at least one Fernet key")
+    if len(keys) == 1:
+        return Fernet(keys[0].encode())
+    return MultiFernet([Fernet(k.encode()) for k in keys])
 
 
 def encrypt_secret(plaintext: str, key: str) -> str:
-    return Fernet(key.encode()).encrypt(plaintext.encode()).decode()
+    return _build_fernet(key).encrypt(plaintext.encode()).decode()
 
 
 def decrypt_secret(ciphertext: str, key: str) -> str:
-    return Fernet(key.encode()).decrypt(ciphertext.encode()).decode()
+    return _build_fernet(key).decrypt(ciphertext.encode()).decode()
 
 
 def mask_secret(secret: str | None) -> str | None:
@@ -17,3 +42,59 @@ def mask_secret(secret: str | None) -> str | None:
         return "*****"
 
     return f"{secret[:4]}...{secret[-4:]}"
+
+
+def validate_outbound_url(url: str, *, allow_private: bool = False) -> str:
+    """Validate an outbound HTTP(S) URL against SSRF targets (cloud IMDS, private IPs)."""
+    cleaned = url.strip()
+    parsed = urlparse(cleaned)
+    allowed_schemes = ("http", "https") if allow_private else ("https",)
+    if parsed.scheme not in allowed_schemes:
+        raise ConfigurationError(
+            f"URL scheme '{parsed.scheme}' not allowed; expected {' or '.join(allowed_schemes)}"
+        )
+
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise ConfigurationError("Outbound URL must include a valid hostname")
+
+    if host in _BLOCKED_HOSTS:
+        raise ConfigurationError(f"Outbound URL host '{host}' is blocked (SSRF protection)")
+
+    if not allow_private:
+        if host in ("localhost",) or host.endswith(".local") or host.endswith(".internal"):
+            raise ConfigurationError(f"Private/local host '{host}' is not allowed in production")
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            ip = None
+        if ip is not None and (
+            ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast
+        ):
+            raise ConfigurationError(f"Non-public IP address '{host}' is blocked (SSRF protection)")
+
+    return cleaned
+
+
+def sanitize_payload_pii(value: Any) -> tuple[Any, list[str]]:
+    """Recursively redact sensitive PII/secrets from nested JSON payloads before DB persistence."""
+    from saddle.guardrails.layer1 import detect_pii, redact_pii
+
+    found: list[str] = []
+
+    def _walk(node: Any) -> Any:
+        if isinstance(node, str):
+            flags = detect_pii(node)
+            if flags:
+                for flag in flags:
+                    if flag not in found:
+                        found.append(flag)
+                return redact_pii(node)
+            return node
+        if isinstance(node, list):
+            return [_walk(item) for item in node]
+        if isinstance(node, dict):
+            return {k: _walk(v) for k, v in node.items()}
+        return node
+
+    return _walk(value), found

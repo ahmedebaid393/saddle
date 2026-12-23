@@ -1,6 +1,7 @@
 from typing import Annotated
 
 from fastapi import Depends, Request
+from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from saddle.config import Settings, get_settings
@@ -45,18 +46,32 @@ def get_embedder() -> EmbeddingProvider:
     return get_default_embedder()
 
 
+def get_redis_client(request: Request) -> Redis | None:
+    return getattr(request.app.state, "redis_client", None)
+
+
+def get_master_encryption_key(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> str:
+    key: str | None = getattr(request.app.state, "encryption_key", None)
+    return key or settings.encryption_key.get_secret_value()
+
+
 def get_health_service(
     db: Annotated[AsyncSession, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
+    redis_client: Annotated[Redis | None, Depends(get_redis_client)],
 ) -> HealthService:
-    return HealthService(db=db, settings=settings)
+    return HealthService(db=db, settings=settings, redis_client=redis_client)
 
 
 def get_provider_service(
     repo: Annotated[ProviderRepository, Depends(get_provider_repository)],
     settings: Annotated[Settings, Depends(get_settings)],
+    encryption_key: Annotated[str, Depends(get_master_encryption_key)],
 ) -> ProviderService:
-    return ProviderService(repo=repo, settings=settings)
+    return ProviderService(repo=repo, settings=settings, encryption_key=encryption_key)
 
 
 def get_run_service(

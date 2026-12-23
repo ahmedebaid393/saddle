@@ -93,6 +93,10 @@ class Layer1InputGuardrail:
         self._threshold = injection_similarity_threshold
         self._exemplar_vectors: list[list[float]] | None = None
 
+    def warmup(self) -> None:
+        """Pre-compute exemplar vectors off the event loop during worker startup."""
+        self._get_exemplar_vectors()
+
     def _get_exemplar_vectors(self) -> list[list[float]]:
         if self._embedder is None:
             return []
