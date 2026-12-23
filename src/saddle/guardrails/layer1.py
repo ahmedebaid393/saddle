@@ -209,6 +209,7 @@ class Layer1OutputGuardrail:
         support_auto_refund_limit_usd: float = 50.0,
         support_hard_refund_cap_usd: float = 500.0,
         custom_rules_by_namespace: dict[str, list[dict[str, Any]]] | None = None,
+        custom_rules_by_tenant_namespace: dict[tuple[str, str], list[dict[str, Any]]] | None = None,
     ) -> None:
         self._embedder = embedder
         self._rules_by_namespace: dict[str, list[dict[str, Any]]] = {
@@ -236,6 +237,9 @@ class Layer1OutputGuardrail:
         }
         if custom_rules_by_namespace:
             self._rules_by_namespace.update(custom_rules_by_namespace)
+        self._rules_by_tenant_namespace: dict[tuple[str, str], list[dict[str, Any]]] = (
+            dict(custom_rules_by_tenant_namespace) if custom_rules_by_tenant_namespace else {}
+        )
 
     async def check_output(
         self,
@@ -244,6 +248,8 @@ class Layer1OutputGuardrail:
         draft_response: str,
         proposed_tool_calls: list[dict[str, Any]],
         retrieved_policies: list[dict[str, Any]],
+        *,
+        tenant_id: str = "default",
     ) -> dict[str, Any]:
         del input_payload
         violations: list[str] = []
@@ -257,8 +263,11 @@ class Layer1OutputGuardrail:
             verdict = "block"
             risk_score = max(risk_score, 0.98)
 
-        # 2. Enforce declarative namespace tool rules deterministically
-        active_rules = self._rules_by_namespace.get(namespace, [])
+        # 2. Enforce declarative tenant+namespace (or namespace default) tool rules
+        active_rules = self._rules_by_tenant_namespace.get(
+            (tenant_id, namespace),
+            self._rules_by_namespace.get(namespace, []),
+        )
         for call in proposed_tool_calls:
             tool_name = str(call.get("tool_name", ""))
             args = call.get("arguments") or {}

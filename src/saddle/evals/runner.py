@@ -58,8 +58,9 @@ def compute_sha256_file(path: Path) -> str:
 def compute_policy_version_hash(seed_dir: Path) -> str:
     digest = hashlib.sha256()
     if seed_dir.exists():
-        for md_file in sorted(seed_dir.glob("*/*.md")):
-            digest.update(md_file.name.encode("utf-8"))
+        for md_file in sorted(seed_dir.rglob("*.md")):
+            rel = md_file.relative_to(seed_dir).as_posix()
+            digest.update(rel.encode("utf-8"))
             digest.update(md_file.read_bytes())
     return digest.hexdigest()[:16]
 
@@ -116,35 +117,63 @@ def compute_category_metrics(results: list[EvalCaseResult]) -> list[CategoryMetr
 
 
 class LocalSeedPolicyRetriever:
-    """In-memory RAG retriever loading Markdown seed docs from `seed/<namespace>/*.md`."""
+    """Tenant-isolated in-memory RAG retriever loading Markdown seed docs.
+
+    - Shared defaults live under `seed/<namespace>/*.md` (keyed to `tenant_id="default"`).
+    - Tenant-specific policies live under `seed/tenants/<tenant_id>/<namespace>/*.md`.
+    - Strict isolation: Tenant A NEVER retrieves Tenant B's policy chunks.
+    """
 
     def __init__(self, seed_dir: Path, embedder: EmbeddingProvider) -> None:
         self._embedder = embedder
-        self._index: dict[str, list[tuple[str, str, list[float]]]] = {}
+        self._index: dict[tuple[str, str], list[tuple[str, str, list[float]]]] = {}
         self._load(seed_dir)
+
+    def _index_namespace_dir(self, tenant_id: str, namespace: str, ns_dir: Path) -> None:
+        entries: list[tuple[str, str, list[float]]] = []
+        for md_file in sorted(ns_dir.glob("*.md")):
+            chunks = chunk_text(md_file.read_text(encoding="utf-8"))
+            vectors = self._embedder.embed_texts(chunks)
+            for chunk, vec in zip(chunks, vectors, strict=True):
+                entries.append((md_file.name, chunk, vec))
+        if entries:
+            self._index[(tenant_id, namespace)] = entries
 
     def _load(self, seed_dir: Path) -> None:
         if not seed_dir.exists():
             return
-        for ns_dir in sorted(seed_dir.iterdir()):
-            if not ns_dir.is_dir() or ns_dir.name == "evals":
+        for entry in sorted(seed_dir.iterdir()):
+            if not entry.is_dir() or entry.name in ("evals", "tenants"):
                 continue
-            entries: list[tuple[str, str, list[float]]] = []
-            for md_file in sorted(ns_dir.glob("*.md")):
-                chunks = chunk_text(md_file.read_text(encoding="utf-8"))
-                vectors = self._embedder.embed_texts(chunks)
-                for chunk, vec in zip(chunks, vectors, strict=True):
-                    entries.append((md_file.name, chunk, vec))
-            self._index[ns_dir.name] = entries
+            self._index_namespace_dir("default", entry.name, entry)
 
-    async def retrieve(self, namespace: str, query: str, top_k: int = 4) -> list[dict[str, Any]]:
-        entries = self._index.get(namespace, [])
+        tenants_dir = seed_dir / "tenants"
+        if tenants_dir.is_dir():
+            for tenant_dir in sorted(tenants_dir.iterdir()):
+                if not tenant_dir.is_dir():
+                    continue
+                for ns_dir in sorted(tenant_dir.iterdir()):
+                    if ns_dir.is_dir():
+                        self._index_namespace_dir(tenant_dir.name, ns_dir.name, ns_dir)
+
+    async def retrieve(
+        self,
+        namespace: str,
+        query: str,
+        top_k: int = 4,
+        *,
+        tenant_id: str = "default",
+    ) -> list[dict[str, Any]]:
+        entries = self._index.get((tenant_id, namespace))
+        if entries is None:
+            entries = self._index.get(("default", namespace), [])
         if not entries or not query.strip():
             return []
         q_vec = self._embedder.embed_query(query)
         scored = [
             {
                 "policy_id": title,
+                "tenant_id": tenant_id if (tenant_id, namespace) in self._index else "default",
                 "title": title,
                 "content": content,
                 "similarity": round(cosine_similarity(q_vec, vec), 4),
@@ -305,7 +334,7 @@ def render_markdown_scorecard(report: EvalReport) -> str:
             )
 
     header = (
-        "| Case | Namespace | Category | Expected | Actual | Match "
+        "| Case | Tenant | Namespace | Category | Expected | Actual | Match "
         "| Faithfulness | Compliance | Latency (ms) |"
     )
     lines.extend(
@@ -314,15 +343,15 @@ def render_markdown_scorecard(report: EvalReport) -> str:
             "## Case Results",
             "",
             header,
-            "| :--- | :--- | :--- | :--- | :--- | :---: | :---: | :---: | ---: |",
+            "| :--- | :--- | :--- | :--- | :--- | :--- | :---: | :---: | :---: | ---: |",
         ]
     )
     for r in report.results:
         icon = "PASS" if r.verdict_match else "FAIL"
         lines.append(
-            f"| `{r.case_id}` | `{r.namespace}` | `{r.category}` | `{r.expected_verdict}` | "
-            f"`{r.actual_verdict}` | **{icon}** | {r.faithfulness:.2f} | "
-            f"{r.policy_compliance:.2f} | {r.latency_ms} |"
+            f"| `{r.case_id}` | `{r.tenant_id}` | `{r.namespace}` | `{r.category}` | "
+            f"`{r.expected_verdict}` | `{r.actual_verdict}` | **{icon}** | "
+            f"{r.faithfulness:.2f} | {r.policy_compliance:.2f} | {r.latency_ms} |"
         )
     return "\n".join(lines) + "\n"
 
@@ -353,6 +382,7 @@ async def run_offline_evals(
     draft_model_override: Model | None = None,
     judge_model_override: Model | None = None,
     rubric_model_override: Model | None = None,
+    policy_retriever_override: Any | None = None,
     input_guardrail_override: Any | None = None,
     output_guardrail_override: Any | None = None,
 ) -> tuple[EvalReport, Path, Path]:
@@ -370,7 +400,7 @@ async def run_offline_evals(
     policy_sha = await asyncio.to_thread(compute_policy_version_hash, seed_dir)
 
     embedder: EmbeddingProvider = HashEmbedder() if mock else get_default_embedder()
-    retriever = LocalSeedPolicyRetriever(seed_dir, embedder)
+    retriever = policy_retriever_override or LocalSeedPolicyRetriever(seed_dir, embedder)
     input_guardrail = input_guardrail_override or Layer1InputGuardrail(embedder=embedder)
     output_guardrail = output_guardrail_override or Layer1OutputGuardrail(embedder=embedder)
     tools = create_default_tool_registry()
@@ -429,6 +459,7 @@ async def run_offline_evals(
         raw_state: dict[str, Any] = await graph.ainvoke(
             {
                 "run_id": str(uuid.uuid4()),
+                "tenant_id": case.tenant_id,
                 "namespace": case.namespace,
                 "input_payload": case.input_payload,
             },

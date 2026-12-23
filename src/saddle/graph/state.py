@@ -37,6 +37,7 @@ class RiskAssessment(BaseModel):
 
 class GovernanceState(TypedDict, total=False):
     run_id: str
+    tenant_id: str
     namespace: str
     input_payload: dict[str, Any]
     sanitized_input: str

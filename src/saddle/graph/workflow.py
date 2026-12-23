@@ -28,7 +28,12 @@ class EventEmitterHook(Protocol):
 
 class PolicyRetrieverHook(Protocol):
     async def retrieve(
-        self, namespace: str, query: str, top_k: int = 5
+        self,
+        namespace: str,
+        query: str,
+        top_k: int = 5,
+        *,
+        tenant_id: str = "default",
     ) -> list[dict[str, Any]]: ...
 
 
@@ -46,6 +51,8 @@ class OutputGuardrailHook(Protocol):
         draft_response: str,
         proposed_tool_calls: list[dict[str, Any]],
         retrieved_policies: list[dict[str, Any]],
+        *,
+        tenant_id: str = "default",
     ) -> dict[str, Any]: ...
 
 
@@ -166,17 +173,25 @@ def build_governance_graph(
     async def rag_retrieve_node(state: GovernanceState) -> GovernanceState:
         await _emit(deps.publisher, state, event_type="node.started", node_name="rag_retrieve")
         policies: list[dict[str, Any]] = []
+        tenant_id = state.get("tenant_id", "default")
         if deps.policy_retriever is not None:
-            policies = await deps.policy_retriever.retrieve(
-                state["namespace"],
-                state.get("sanitized_input", ""),
-            )
+            try:
+                policies = await deps.policy_retriever.retrieve(
+                    state["namespace"],
+                    state.get("sanitized_input", ""),
+                    tenant_id=tenant_id,
+                )
+            except TypeError:
+                policies = await deps.policy_retriever.retrieve(
+                    state["namespace"],
+                    state.get("sanitized_input", ""),
+                )
         await _emit(
             deps.publisher,
             state,
             event_type="node.completed",
             node_name="rag_retrieve",
-            payload={"policy_count": len(policies)},
+            payload={"policy_count": len(policies), "tenant_id": tenant_id},
         )
         return {"retrieved_policies": policies}
 
@@ -197,6 +212,7 @@ def build_governance_graph(
         feedback = state.get("reviewer_feedback")
 
         prompt_parts = [
+            f"Tenant: {state.get('tenant_id', 'default')}",
             f"Namespace: {state['namespace']}",
             f"Request payload: {json.dumps(state.get('input_payload', {}), ensure_ascii=False)}",
         ]
@@ -246,17 +262,29 @@ def build_governance_graph(
         await _emit(deps.publisher, state, event_type="node.started", node_name="risk_judge")
 
         l1_eval: dict[str, Any] = {}
+        tenant_id = state.get("tenant_id", "default")
         if deps.output_guardrail is not None:
-            l1_eval = await deps.output_guardrail.check_output(
-                state["namespace"],
-                state.get("input_payload", {}),
-                state.get("draft_response", ""),
-                state.get("proposed_tool_calls", []),
-                state.get("retrieved_policies", []),
-            )
+            try:
+                l1_eval = await deps.output_guardrail.check_output(
+                    state["namespace"],
+                    state.get("input_payload", {}),
+                    state.get("draft_response", ""),
+                    state.get("proposed_tool_calls", []),
+                    state.get("retrieved_policies", []),
+                    tenant_id=tenant_id,
+                )
+            except TypeError:
+                l1_eval = await deps.output_guardrail.check_output(
+                    state["namespace"],
+                    state.get("input_payload", {}),
+                    state.get("draft_response", ""),
+                    state.get("proposed_tool_calls", []),
+                    state.get("retrieved_policies", []),
+                )
 
         judge_prompt = json.dumps(
             {
+                "tenant_id": tenant_id,
                 "namespace": state["namespace"],
                 "input_payload": state.get("input_payload", {}),
                 "retrieved_policies": state.get("retrieved_policies", []),
@@ -349,6 +377,7 @@ def build_governance_graph(
         """
         interrupt_payload = {
             "run_id": state.get("run_id"),
+            "tenant_id": state.get("tenant_id", "default"),
             "namespace": state.get("namespace"),
             "draft_response": state.get("draft_response", ""),
             "proposed_tool_calls": state.get("proposed_tool_calls", []),
@@ -412,6 +441,7 @@ def build_governance_graph(
             tool_results = await deps.tool_executor.execute_tools(state["namespace"], proposed)
 
         final_output = {
+            "tenant_id": state.get("tenant_id", "default"),
             "response": state.get("draft_response", ""),
             "verdict": "allow",
             "execution_mode": "advisory" if advisory_mode else "execute",
@@ -458,6 +488,7 @@ def build_governance_graph(
             )
 
         final_output = {
+            "tenant_id": state.get("tenant_id", "default"),
             "response": "Request blocked by Saddle governance policies.",
             "verdict": "block",
             "risk_score": risk_score,

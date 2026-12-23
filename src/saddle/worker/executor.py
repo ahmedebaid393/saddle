@@ -353,6 +353,7 @@ class LangGraphRunExecutor:
                 else:
                     graph_input = GovernanceState(
                         run_id=str(run_id),
+                        tenant_id=getattr(run, "tenant_id", "default"),
                         namespace=run.namespace,
                         input_payload=run.input_payload,
                         revision_count=run.revision_count,
