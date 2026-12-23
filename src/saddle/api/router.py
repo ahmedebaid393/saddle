@@ -7,9 +7,11 @@ from saddle.api.routes.policies import router as policies_router
 from saddle.api.routes.profiles import router as profiles_router
 from saddle.api.routes.providers import router as providers_router
 from saddle.api.routes.runs import router as runs_router
+from saddle.api.routes.ui import router as ui_router
 
 api_router = APIRouter()
 api_router.include_router(health_router)
+api_router.include_router(ui_router)
 api_router.include_router(auth_router)
 api_router.include_router(providers_router)
 api_router.include_router(profiles_router)

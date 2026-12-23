@@ -1,0 +1,328 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Saddle — AI Governance Reviewer Inbox</title>
+  <style>
+    :root {
+      --bg: #0b1020;
+      --surface: #121a2f;
+      --surface-2: #1a2542;
+      --border: #27355a;
+      --text: #e6ecf8;
+      --muted: #93a4c7;
+      --accent: #5b8cff;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 16px 24px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+    }
+    .brand { font-size: 18px; font-weight: 700; display: flex; align-items: center; gap: 10px; }
+    .pill {
+      font-size: 12px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .pill.ok { color: var(--ok); border-color: rgba(34,197,94,.4); }
+    .pill.warn { color: var(--warn); border-color: rgba(245,158,11,.4); }
+    .pill.danger { color: var(--danger); border-color: rgba(239,68,68,.4); }
+    .controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    input, textarea {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 10px;
+      font-size: 13px;
+    }
+    button {
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      padding: 7px 14px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 13px;
+    }
+    button:hover { border-color: var(--accent); }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    button.ok { background: #15803d; border-color: #16a34a; color: #fff; }
+    button.warn { background: #b45309; border-color: #d97706; color: #fff; }
+    button.danger { background: #b91c1c; border-color: #dc2626; color: #fff; }
+    nav {
+      display: flex;
+      gap: 8px;
+      padding: 12px 24px 0;
+      border-bottom: 1px solid var(--border);
+    }
+    nav button {
+      border-radius: 8px 8px 0 0;
+      border-bottom: none;
+      background: transparent;
+      color: var(--muted);
+    }
+    nav button.active {
+      background: var(--surface);
+      color: var(--text);
+      border-color: var(--border);
+    }
+    main { max-width: 1120px; margin: 20px auto; padding: 0 24px 48px; }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 20px;
+      margin-bottom: 14px;
+    }
+    .row { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+    pre {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      overflow-x: auto;
+      font-size: 12px;
+      color: #c9d6f0;
+    }
+    .actions { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+    .empty { text-align: center; color: var(--muted); padding: 40px 16px; }
+    .toast {
+      position: fixed;
+      bottom: 20px;
+      right: 20px;
+      background: var(--surface-2);
+      border: 1px solid var(--accent);
+      padding: 10px 16px;
+      border-radius: 8px;
+      display: none;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>Saddle Governance Console</span>
+      <span id="health-pill" class="pill">checking...</span>
+    </div>
+    <div class="controls">
+      <input id="tenant-input" placeholder="Tenant ID (default)" value="default" style="width:140px" />
+      <input id="apikey-input" type="password" placeholder="X-API-Key (optional)" style="width:190px" />
+      <input id="reviewer-input" placeholder="Reviewer email" value="reviewer@saddle.dev" style="width:170px" />
+      <button class="primary" onclick="refreshAll()">Refresh</button>
+    </div>
+  </header>
+
+  <nav>
+    <button id="tab-hitl" class="active" onclick="switchTab('hitl')">HITL Approval Inbox</button>
+    <button id="tab-conflicts" onclick="switchTab('conflicts')">Policy Conflicts</button>
+    <button id="tab-runs" onclick="switchTab('runs')">Recent Runs &amp; SSE</button>
+  </nav>
+
+  <main>
+    <section id="panel-hitl"></section>
+    <section id="panel-conflicts" style="display:none"></section>
+    <section id="panel-runs" style="display:none"></section>
+  </main>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    let activeTab = "hitl";
+
+    function apiHeaders() {
+      const headers = { "Content-Type": "application/json" };
+      const key = document.getElementById("apikey-input").value.trim();
+      const tenant = document.getElementById("tenant-input").value.trim();
+      if (key) headers["X-API-Key"] = key;
+      if (tenant) headers["X-Tenant-ID"] = tenant;
+      return headers;
+    }
+
+    function showToast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.style.display = "block";
+      setTimeout(() => { el.style.display = "none"; }, 3200);
+    }
+
+    function switchTab(tab) {
+      activeTab = tab;
+      ["hitl", "conflicts", "runs"].forEach((t) => {
+        document.getElementById(`panel-${t}`).style.display = t === tab ? "block" : "none";
+        document.getElementById(`tab-${t}`).classList.toggle("active", t === tab);
+      });
+      refreshAll();
+    }
+
+    async function loadHealth() {
+      const pill = document.getElementById("health-pill");
+      try {
+        const res = await fetch("/health");
+        const data = await res.json();
+        pill.textContent = `API: ${data.status} | DB: ${data.database} | Redis: ${data.redis}`;
+        pill.className = `pill ${data.status === "ok" ? "ok" : "danger"}`;
+      } catch {
+        pill.textContent = "API unreachable";
+        pill.className = "pill danger";
+      }
+    }
+
+    async function loadHitl() {
+      const container = document.getElementById("panel-hitl");
+      const res = await fetch("/runs?status=waiting_approval&limit=50", { headers: apiHeaders() });
+      if (!res.ok) {
+        container.innerHTML = `<div class="card">Error loading HITL queue: HTTP ${res.status}</div>`;
+        return;
+      }
+      const runs = await res.json();
+      if (!runs.length) {
+        container.innerHTML = `<div class="empty">No runs waiting for human approval.</div>`;
+        return;
+      }
+      container.innerHTML = runs.map((r) => `
+        <div class="card">
+          <div class="row">
+            <div>
+              <strong>${r.namespace}</strong> &middot; <code>${r.id}</code>
+            </div>
+            <div>
+              <span class="pill warn">waiting_approval</span>
+              <span class="pill">risk: ${r.risk_score ?? "n/a"}</span>
+              <span class="pill">rev: ${r.revision_count}</span>
+            </div>
+          </div>
+          <pre>${JSON.stringify(r.final_output || r.input_payload, null, 2)}</pre>
+          <textarea id="fb-${r.id}" rows="2" style="width:100%" placeholder="Reviewer feedback (required for Revise)..."></textarea>
+          <div class="actions">
+            <button class="ok" onclick="submitDecision('${r.id}', 'approve')">Approve</button>
+            <button class="warn" onclick="submitDecision('${r.id}', 'revise')">Revise</button>
+            <button class="danger" onclick="submitDecision('${r.id}', 'reject')">Reject</button>
+          </div>
+        </div>
+      `).join("");
+    }
+
+    async function submitDecision(runId, action) {
+      const feedback = document.getElementById(`fb-${runId}`).value.trim() || null;
+      const reviewer = document.getElementById("reviewer-input").value.trim() || "reviewer";
+      const res = await fetch(`/runs/${runId}/decision`, {
+        method: "POST",
+        headers: apiHeaders(),
+        body: JSON.stringify({ reviewer, action, feedback }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        showToast(`Decision failed (${res.status}): ${err.detail || "error"}`);
+        return;
+      }
+      showToast(`Submitted '${action}' for run ${runId.slice(0, 8)}`);
+      refreshAll();
+    }
+
+    async function loadConflicts() {
+      const container = document.getElementById("panel-conflicts");
+      const res = await fetch("/policies?status=conflict_pending", { headers: apiHeaders() });
+      if (!res.ok) {
+        container.innerHTML = `<div class="card">Error loading conflicts: HTTP ${res.status}</div>`;
+        return;
+      }
+      const policies = await res.json();
+      if (!policies.length) {
+        container.innerHTML = `<div class="empty">No pending policy conflicts.</div>`;
+        return;
+      }
+      container.innerHTML = policies.map((p) => `
+        <div class="card">
+          <div class="row">
+            <div><strong>${p.title}</strong> (${p.namespace}) &middot; <code>${p.id}</code></div>
+            <span class="pill danger">${p.conflict_report?.classification || "conflict"}</span>
+          </div>
+          <p style="color:var(--muted);margin:8px 0">${p.conflict_report?.summary || ""}</p>
+          <pre>${p.content}</pre>
+          <div class="actions">
+            <button class="primary" onclick="resolveConflict('${p.id}', 'replace')">Replace Existing</button>
+            <button class="ok" onclick="resolveConflict('${p.id}', 'keep_both')">Keep Both</button>
+            <button class="danger" onclick="resolveConflict('${p.id}', 'ignore')">Ignore</button>
+          </div>
+        </div>
+      `).join("");
+    }
+
+    async function resolveConflict(policyId, action) {
+      const res = await fetch(`/policies/${policyId}/resolve`, {
+        method: "POST",
+        headers: apiHeaders(),
+        body: JSON.stringify({ action }),
+      });
+      if (!res.ok) {
+        showToast(`Resolve failed: HTTP ${res.status}`);
+        return;
+      }
+      showToast(`Resolved policy ${policyId.slice(0, 8)} via '${action}'`);
+      refreshAll();
+    }
+
+    async function loadRuns() {
+      const container = document.getElementById("panel-runs");
+      const res = await fetch("/runs?limit=25", { headers: apiHeaders() });
+      if (!res.ok) {
+        container.innerHTML = `<div class="card">Error loading runs: HTTP ${res.status}</div>`;
+        return;
+      }
+      const runs = await res.json();
+      if (!runs.length) {
+        container.innerHTML = `<div class="empty">No governance runs recorded yet.</div>`;
+        return;
+      }
+      container.innerHTML = runs.map((r) => {
+        const cls = r.status === "completed" ? "ok" : r.status === "blocked" ? "danger" : "warn";
+        return `
+          <div class="card">
+            <div class="row">
+              <div><strong>${r.namespace}</strong> &middot; <code>${r.id}</code></div>
+              <div>
+                <span class="pill ${cls}">${r.status}</span>
+                <span class="pill">verdict: ${r.verdict ?? "pending"}</span>
+                <span class="pill">${r.latency_ms ?? "-"} ms</span>
+                <span class="pill">$${(r.estimated_cost_usd ?? 0).toFixed(4)}</span>
+              </div>
+            </div>
+            <pre>${JSON.stringify(r.final_output || r.input_payload, null, 2)}</pre>
+          </div>
+        `;
+      }).join("");
+    }
+
+    async function refreshAll() {
+      await loadHealth();
+      if (activeTab === "hitl") await loadHitl();
+      if (activeTab === "conflicts") await loadConflicts();
+      if (activeTab === "runs") await loadRuns();
+    }
+
+    refreshAll();
+  </script>
+</body>
+</html>
