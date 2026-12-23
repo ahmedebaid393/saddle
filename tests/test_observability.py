@@ -51,7 +51,11 @@ async def test_metrics_requires_admin_when_auth_enabled() -> None:
     assert resp.status_code == 403
 
 
-def test_settings_fail_closed_in_production() -> None:
+def test_settings_fail_closed_in_production(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Ensure ambient CI/local env vars do not mask Settings class defaults
+    monkeypatch.delenv("AUTH_ENABLED", raising=False)
+    monkeypatch.delenv("DEBUG", raising=False)
+    monkeypatch.delenv("ENVIRONMENT", raising=False)
     key = SecretStr(Fernet.generate_key().decode())
     strong_db = "postgresql+asyncpg://app_user:s3cr3t-str0ng-pw@db.internal:5432/saddle"
 
