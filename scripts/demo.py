@@ -23,16 +23,32 @@ def _banner(title: str) -> None:
     print(f"\n{'=' * 72}\n  {title}\n{'=' * 72}")
 
 
-async def _wait_for_stream(client: httpx.AsyncClient, run_id: str) -> list[str]:
+async def _wait_for_stream(
+    client: httpx.AsyncClient,
+    run_id: str,
+    *,
+    last_event_id: int = 0,
+) -> tuple[list[str], int]:
     events: list[str] = []
-    async with client.stream("GET", f"/runs/{run_id}/stream", timeout=120.0) as response:
+    latest_id = last_event_id
+    headers = {"Last-Event-ID": str(last_event_id)} if last_event_id > 0 else {}
+    async with client.stream(
+        "GET",
+        f"/runs/{run_id}/stream",
+        headers=headers,
+        timeout=120.0,
+    ) as response:
         response.raise_for_status()
         async for line in response.aiter_lines():
-            if line.startswith("event:"):
+            if line.startswith("id:"):
+                raw_id = line.split(":", 1)[1].strip()
+                if raw_id.isdigit():
+                    latest_id = max(latest_id, int(raw_id))
+            elif line.startswith("event:"):
                 event_type = line.split(":", 1)[1].strip()
                 events.append(event_type)
                 print(f"  [SSE] event={event_type}")
-    return events
+    return events, latest_id
 
 
 async def run_demo(base_url: str) -> None:
@@ -114,7 +130,7 @@ async def run_demo(base_url: str) -> None:
         hitl_run_id = r1.json()["id"]
         print(f"  Duplicate POST /runs returned identical run_id={hitl_run_id}")
 
-        await _wait_for_stream(client, hitl_run_id)
+        _, last_id = await _wait_for_stream(client, hitl_run_id)
         paused = (await client.get(f"/runs/{hitl_run_id}")).json()
         print(
             f"  Run state after first pass: status={paused['status']} verdict={paused['verdict']}"
@@ -131,7 +147,7 @@ async def run_demo(base_url: str) -> None:
                 },
             )
             dec.raise_for_status()
-            await _wait_for_stream(client, hitl_run_id)
+            await _wait_for_stream(client, hitl_run_id, last_event_id=last_id)
             done = (await client.get(f"/runs/{hitl_run_id}")).json()
             print(
                 f"  Final run state: status={done['status']} verdict={done['verdict']} "

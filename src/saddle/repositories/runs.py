@@ -121,6 +121,9 @@ class RunRepository:
         *,
         event_payload: dict[str, Any],
     ) -> HumanDecision:
+        run = await self.get_by_id(decision.run_id)
+        if run is not None:
+            run.status = "queued"
         self._db.add(decision)
         await self._db.flush()
         self._db.add(
