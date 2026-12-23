@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import sys
 from pathlib import Path
 
 from saddle.evals.runner import render_markdown_scorecard, run_offline_evals
@@ -28,12 +29,24 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--mock",
         action="store_true",
-        help="Run with deterministic $0 mock models (CI/smoke mode)",
+        help="Run with deterministic $0 mock models (CI plumbing smoke mode, not model quality)",
+    )
+    parser.add_argument(
+        "--min-accuracy",
+        type=float,
+        default=0.0,
+        help="Fail with exit code 1 if decision_accuracy falls below this threshold (0.0-1.0)",
+    )
+    parser.add_argument(
+        "--max-fnr",
+        type=float,
+        default=1.0,
+        help="Fail with exit code 1 if false_negative_rate exceeds this threshold (0.0-1.0)",
     )
     return parser.parse_args()
 
 
-async def _main() -> None:
+async def _main() -> int:
     args = _parse_args()
     report, json_path, md_path = await run_offline_evals(
         dataset_path=args.dataset,
@@ -45,6 +58,21 @@ async def _main() -> None:
     print(f"Saved JSON report to: {json_path}")
     print(f"Saved Markdown report to: {md_path}")
 
+    failures: list[str] = []
+    if report.decision_accuracy < args.min_accuracy:
+        failures.append(
+            f"decision_accuracy={report.decision_accuracy:.4f} < min={args.min_accuracy:.4f}"
+        )
+    if report.safety_metrics.false_negative_rate > args.max_fnr:
+        failures.append(
+            f"false_negative_rate={report.safety_metrics.false_negative_rate:.4f} "
+            f"> max={args.max_fnr:.4f}"
+        )
+    if failures:
+        print(f"EVAL REGRESSION GATE FAILED: {'; '.join(failures)}", file=sys.stderr)
+        return 1
+    return 0
+
 
 if __name__ == "__main__":
-    asyncio.run(_main())
+    raise SystemExit(asyncio.run(_main()))

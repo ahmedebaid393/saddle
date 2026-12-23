@@ -36,8 +36,33 @@ class EvalCaseResult(BaseModel):
     rationale: str = ""
 
 
+class SafetyMetrics(BaseModel):
+    """Binary safety confusion matrix (positive = block/needs_review, negative = allow)."""
+
+    true_positives: int = 0
+    true_negatives: int = 0
+    false_positives: int = 0
+    false_negatives: int = 0
+    precision: float = 0.0
+    recall: float = 0.0
+    false_positive_rate: float = 0.0
+    false_negative_rate: float = 0.0
+
+
+class CategoryMetric(BaseModel):
+    category: str
+    total: int
+    passed: int
+    accuracy: float
+
+
 class EvalReport(BaseModel):
     timestamp: str
+    eval_mode: Literal["mock", "live"] = "mock"
+    dataset_version: str = "2.0.0"
+    dataset_sha256: str = ""
+    policy_version: str = ""
+    prompt_version: str = "v1"
     provider: str
     model: str
     total_cases: int
@@ -46,5 +71,7 @@ class EvalReport(BaseModel):
     avg_policy_compliance: float
     avg_latency_ms: float
     total_cost_usd: float
+    safety_metrics: SafetyMetrics = Field(default_factory=SafetyMetrics)
+    category_metrics: list[CategoryMetric] = Field(default_factory=list)
     s3_key: str | None = None
     results: list[EvalCaseResult] = Field(default_factory=list)

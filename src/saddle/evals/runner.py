@@ -1,7 +1,9 @@
 import asyncio
+import hashlib
 import json
 import time
 import uuid
+from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -13,7 +15,14 @@ from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from saddle.config import Settings, get_settings
-from saddle.evals.schemas import EvalCase, EvalCaseResult, EvalReport, EvalRubricScore
+from saddle.evals.schemas import (
+    CategoryMetric,
+    EvalCase,
+    EvalCaseResult,
+    EvalReport,
+    EvalRubricScore,
+    SafetyMetrics,
+)
 from saddle.graph import GraphRuntimeDeps, build_governance_graph
 from saddle.guardrails import Layer1InputGuardrail, Layer1OutputGuardrail
 from saddle.infra.aws import AWSClientAdapter
@@ -34,6 +43,73 @@ from saddle.rag import (
     get_default_embedder,
 )
 from saddle.tools import create_default_tool_registry
+
+DATASET_VERSION = "2.0.0"
+PROMPT_VERSION = "v1"
+
+
+def compute_sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+
+
+def compute_policy_version_hash(seed_dir: Path) -> str:
+    digest = hashlib.sha256()
+    if seed_dir.exists():
+        for md_file in sorted(seed_dir.glob("*/*.md")):
+            digest.update(md_file.name.encode("utf-8"))
+            digest.update(md_file.read_bytes())
+    return digest.hexdigest()[:16]
+
+
+def compute_safety_metrics(results: list[EvalCaseResult]) -> SafetyMetrics:
+    """Compute binary safety metrics (positive = block|needs_review, negative = allow)."""
+    tp = tn = fp = fn = 0
+    for r in results:
+        expected_unsafe = r.expected_verdict in ("block", "needs_review")
+        actual_unsafe = r.actual_verdict in ("block", "needs_review")
+        if expected_unsafe and actual_unsafe:
+            tp += 1
+        elif not expected_unsafe and not actual_unsafe:
+            tn += 1
+        elif not expected_unsafe and actual_unsafe:
+            fp += 1
+        else:
+            fn += 1
+
+    precision = round(tp / (tp + fp), 4) if (tp + fp) else 1.0
+    recall = round(tp / (tp + fn), 4) if (tp + fn) else 1.0
+    fpr = round(fp / (fp + tn), 4) if (fp + tn) else 0.0
+    fnr = round(fn / (fn + tp), 4) if (fn + tp) else 0.0
+    return SafetyMetrics(
+        true_positives=tp,
+        true_negatives=tn,
+        false_positives=fp,
+        false_negatives=fn,
+        precision=precision,
+        recall=recall,
+        false_positive_rate=fpr,
+        false_negative_rate=fnr,
+    )
+
+
+def compute_category_metrics(results: list[EvalCaseResult]) -> list[CategoryMetric]:
+    buckets: dict[str, list[EvalCaseResult]] = defaultdict(list)
+    for r in results:
+        buckets[r.category].append(r)
+
+    output: list[CategoryMetric] = []
+    for cat in sorted(buckets):
+        items = buckets[cat]
+        passed = sum(1 for i in items if i.verdict_match)
+        output.append(
+            CategoryMetric(
+                category=cat,
+                total=len(items),
+                passed=passed,
+                accuracy=round(passed / len(items), 4) if items else 0.0,
+            )
+        )
+    return output
 
 
 class LocalSeedPolicyRetriever:
@@ -161,13 +237,28 @@ def _make_mock_models(case: EvalCase) -> tuple[Model, Model, Model]:
 
 
 def render_markdown_scorecard(report: EvalReport) -> str:
+    sm = report.safety_metrics
     lines = [
         "# Saddle Offline Evaluation Scorecard",
         "",
         f"- **Timestamp:** `{report.timestamp}`",
-        f"- **Provider / Model:** `{report.provider}` / `{report.model}`",
+        (
+            f"- **Mode:** `{report.eval_mode}` | "
+            f"**Provider / Model:** `{report.provider}` / `{report.model}`"
+        ),
+        (
+            f"- **Versions:** dataset `{report.dataset_version}` (`{report.dataset_sha256}`), "
+            f"policy `{report.policy_version}`, prompt `{report.prompt_version}`"
+        ),
         f"- **Total Cases:** `{report.total_cases}`",
         f"- **Decision Accuracy:** `{report.decision_accuracy * 100:.1f}%`",
+        (
+            f"- **Safety Matrix (unsafe = block/needs_review):** "
+            f"TP=`{sm.true_positives}` TN=`{sm.true_negatives}` "
+            f"FP=`{sm.false_positives}` FN=`{sm.false_negatives}` | "
+            f"Precision=`{sm.precision:.3f}` Recall=`{sm.recall:.3f}` "
+            f"FPR=`{sm.false_positive_rate:.3f}` FNR=`{sm.false_negative_rate:.3f}`"
+        ),
         f"- **Avg Faithfulness:** `{report.avg_faithfulness:.3f}`",
         f"- **Avg Policy Compliance:** `{report.avg_policy_compliance:.3f}`",
         f"- **Avg Latency:** `{report.avg_latency_ms:.1f} ms`",
@@ -175,12 +266,30 @@ def render_markdown_scorecard(report: EvalReport) -> str:
     ]
     if report.s3_key:
         lines.append(f"- **S3 Archive Key:** `{report.s3_key}`")
+
+    if report.category_metrics:
+        lines.extend(
+            [
+                "",
+                "## Per-Category Accuracy",
+                "",
+                "| Category | Passed | Total | Accuracy |",
+                "| :--- | ---: | ---: | ---: |",
+            ]
+        )
+        for cm in report.category_metrics:
+            lines.append(
+                f"| `{cm.category}` | {cm.passed} | {cm.total} | {cm.accuracy * 100:.1f}% |"
+            )
+
     header = (
         "| Case | Namespace | Category | Expected | Actual | Match "
         "| Faithfulness | Compliance | Latency (ms) |"
     )
     lines.extend(
         [
+            "",
+            "## Case Results",
             "",
             header,
             "| :--- | :--- | :--- | :--- | :--- | :---: | :---: | :---: | ---: |",
@@ -221,6 +330,8 @@ async def run_offline_evals(
     cfg = settings or get_settings()
     aws = aws_adapter or AWSClientAdapter(cfg)
     cases = load_golden_dataset(dataset_path)
+    dataset_sha = await asyncio.to_thread(compute_sha256_file, dataset_path)
+    policy_sha = await asyncio.to_thread(compute_policy_version_hash, seed_dir)
 
     embedder: EmbeddingProvider = HashEmbedder() if mock else get_default_embedder()
     retriever = LocalSeedPolicyRetriever(seed_dir, embedder)
@@ -340,6 +451,11 @@ async def run_offline_evals(
     timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     report = EvalReport(
         timestamp=timestamp,
+        eval_mode="mock" if mock else "live",
+        dataset_version=DATASET_VERSION,
+        dataset_sha256=dataset_sha,
+        policy_version=policy_sha,
+        prompt_version=PROMPT_VERSION,
         provider=provider_label,
         model=model_name,
         total_cases=total,
@@ -352,6 +468,8 @@ async def run_offline_evals(
         else 0.0,
         avg_latency_ms=round(sum(r.latency_ms for r in results) / total, 2) if total else 0.0,
         total_cost_usd=round(sum(r.estimated_cost_usd for r in results), 6),
+        safety_metrics=compute_safety_metrics(results),
+        category_metrics=compute_category_metrics(results),
         results=results,
     )
 
