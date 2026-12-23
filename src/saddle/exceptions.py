@@ -8,3 +8,7 @@ class NotFoundError(SaddleError):
 
 class ConflictError(SaddleError):
     """Raised when an operation conflicts with existing state."""
+
+
+class ConfigurationError(SaddleError):
+    """Raised when runtime configuration is missing or invalid."""

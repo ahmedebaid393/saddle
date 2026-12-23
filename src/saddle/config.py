@@ -4,6 +4,8 @@ from typing import Literal
 from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from saddle.schemas.providers import ProviderType
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
@@ -17,6 +19,14 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379/0"
 
     encryption_key: SecretStr
+
+    default_llm_provider: ProviderType = "ollama"
+    default_llm_model: str = "qwen2.5-coder:14b"
+    ollama_base_url: str = "http://localhost:11434"
+
+    gemini_api_key: SecretStr | None = None
+    openai_api_key: SecretStr | None = None
+    anthropic_api_key: SecretStr | None = None
 
 
 @lru_cache

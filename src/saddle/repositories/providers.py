@@ -39,3 +39,7 @@ class ProviderRepository:
     async def delete(self, provider: ProviderConfig) -> None:
         await self._db.delete(provider)
         await self._db.commit()
+
+    async def get_default(self) -> ProviderConfig | None:
+        stmt = select(ProviderConfig).where(ProviderConfig.is_default.is_(True)).limit(1)
+        return (await self._db.scalars(stmt)).first()
