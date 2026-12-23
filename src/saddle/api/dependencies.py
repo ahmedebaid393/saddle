@@ -91,7 +91,7 @@ def get_run_service(
         job_queue=job_queue,
         max_revisions=settings.max_revisions,
         profile_repo=PolicyProfileRepository(db),
-        rate_limiter=RedisRateLimiter(redis_client),
+        rate_limiter=RedisRateLimiter(redis_client, failure_mode=settings.rate_limit_failure_mode),
         budget_ledger=BudgetReservationRepository(db),
         default_estimated_cost_usd=settings.default_estimated_run_cost_usd,
         budget_reservation_ttl_seconds=settings.budget_reservation_ttl_seconds,

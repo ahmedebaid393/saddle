@@ -87,7 +87,7 @@ async def test_health_service_reports_degraded_on_dependency_outage() -> None:
     assert result.redis == "error"
 
 
-async def test_redis_rate_limiter_fails_open_during_redis_outage() -> None:
+async def test_redis_rate_limiter_failure_modes() -> None:
     class _BrokenRedis:
         async def incr(self, _key: str) -> int:
             raise ConnectionError("Redis down")
@@ -95,5 +95,18 @@ async def test_redis_rate_limiter_fails_open_during_redis_outage() -> None:
         async def expire(self, _key: str, _ttl: int) -> None:
             return None
 
-    limiter = RedisRateLimiter(_BrokenRedis())  # type: ignore[arg-type]
-    await limiter.check_rate_limit(tenant_id="acme", namespace="support", limit_rpm=1)
+    # 1. Explicit fail_open allows requests
+    open_limiter = RedisRateLimiter(_BrokenRedis(), failure_mode="fail_open")  # type: ignore[arg-type]
+    await open_limiter.check_rate_limit(tenant_id="acme", namespace="support", limit_rpm=1)
+    await open_limiter.check_rate_limit(tenant_id="acme", namespace="support", limit_rpm=1)
+
+    # 2. Explicit fail_closed blocks immediately on Redis error
+    closed_limiter = RedisRateLimiter(_BrokenRedis(), failure_mode="fail_closed")  # type: ignore[arg-type]
+    with pytest.raises(RateLimitExceededError, match="failing closed"):
+        await closed_limiter.check_rate_limit(tenant_id="acme", namespace="support", limit_rpm=10)
+
+    # 3. Default local_fallback enforces bounded in-memory cap
+    fb_limiter = RedisRateLimiter(_BrokenRedis(), failure_mode="local_fallback")  # type: ignore[arg-type]
+    await fb_limiter.check_rate_limit(tenant_id="acme", namespace="support", limit_rpm=1)
+    with pytest.raises(RateLimitExceededError, match="local fallback"):
+        await fb_limiter.check_rate_limit(tenant_id="acme", namespace="support", limit_rpm=1)

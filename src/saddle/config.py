@@ -30,6 +30,9 @@ class Settings(BaseSettings):
     max_revisions: int = 3
     default_estimated_run_cost_usd: float = 0.05
     budget_reservation_ttl_seconds: int = 900
+    rate_limit_failure_mode: Literal["fail_open", "fail_closed", "local_fallback"] = (
+        "local_fallback"
+    )
 
     gemini_api_key: SecretStr | None = None
     openai_api_key: SecretStr | None = None
