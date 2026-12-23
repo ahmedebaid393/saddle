@@ -49,6 +49,39 @@ def _lookup_pricing(model: str) -> ModelPricing | None:
     return best_match
 
 
+# Conservative upper-bound fallback pricing for unrecognized cloud model IDs.
+CONSERVATIVE_UNKNOWN_CLOUD_PRICING = ModelPricing(input_per_1m_usd=5.00, output_per_1m_usd=25.00)
+ESTIMATED_BASE_INPUT_TOKENS_PER_CALL = 4_000
+ESTIMATED_MAX_OUTPUT_TOKENS_PER_CALL = 1_500
+
+
+def estimate_max_run_cost_usd(
+    *,
+    provider: TrackedProvider,
+    model: str,
+    max_revisions: int = 3,
+    input_payload_bytes: int = 0,
+    default_floor_usd: float = 0.05,
+) -> float:
+    """Compute a conservative server-side budget reservation estimate for a governance run.
+
+    Never trusts caller-supplied cost hints. Scales with provider/model pricing,
+    maximum revision loops (2 LLM calls per draft+judge pass), and input size.
+    """
+    floor = round(max(default_floor_usd, 0.0), 6)
+    if provider in ("ollama", "test"):
+        return floor
+
+    pricing = _lookup_pricing(model) or CONSERVATIVE_UNKNOWN_CLOUD_PRICING
+    worst_case_calls = 2 * (1 + max(0, max_revisions))
+    est_input_tokens = ESTIMATED_BASE_INPUT_TOKENS_PER_CALL + max(0, input_payload_bytes) // 3
+    per_call_usd = (est_input_tokens / 1_000_000) * pricing.input_per_1m_usd + (
+        ESTIMATED_MAX_OUTPUT_TOKENS_PER_CALL / 1_000_000
+    ) * pricing.output_per_1m_usd
+    computed = round(worst_case_calls * per_call_usd, 6)
+    return max(computed, floor)
+
+
 def estimate_cost_usd(
     provider: TrackedProvider,
     model: str,

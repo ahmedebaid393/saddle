@@ -1,8 +1,10 @@
+import json
 import uuid
 
 from saddle.db.models import GovernanceRun, HumanDecision
 from saddle.exceptions import ConflictError, NotFoundError, RateLimitExceededError
 from saddle.infra.ratelimit import RateLimiter
+from saddle.llm.metrics import TrackedProvider, estimate_max_run_cost_usd
 from saddle.repositories.budgets import BudgetLedger
 from saddle.repositories.profiles import PolicyProfileRepository
 from saddle.repositories.providers import ProviderRepository
@@ -31,6 +33,8 @@ class RunService:
         budget_ledger: BudgetLedger | None = None,
         default_estimated_cost_usd: float = 0.05,
         budget_reservation_ttl_seconds: int = 900,
+        default_llm_provider: TrackedProvider = "ollama",
+        default_llm_model: str = "qwen2.5-coder:14b",
     ) -> None:
         self._run_repo = run_repo
         self._provider_repo = provider_repo
@@ -41,6 +45,8 @@ class RunService:
         self._budget_ledger = budget_ledger
         self._default_estimated_cost_usd = default_estimated_cost_usd
         self._budget_reservation_ttl_seconds = budget_reservation_ttl_seconds
+        self._default_llm_provider: TrackedProvider = default_llm_provider
+        self._default_llm_model = default_llm_model
 
     async def _get_by_idempotency(self, key: str, tenant_id: str) -> GovernanceRun | None:
         try:
@@ -87,10 +93,40 @@ class RunService:
                 limit_rpm=rpm_limit,
             )
 
-        estimated_cost = (
-            payload.estimated_cost_usd
-            if payload.estimated_cost_usd is not None
-            else self._default_estimated_cost_usd
+        resolved_provider: TrackedProvider = self._default_llm_provider
+        resolved_model = self._default_llm_model
+        if payload.provider_config_id is not None:
+            try:
+                provider = await self._provider_repo.get_by_id(
+                    payload.provider_config_id, tenant_id=tenant_id
+                )
+            except TypeError:
+                provider = await self._provider_repo.get_by_id(payload.provider_config_id)
+            if provider is None:
+                raise NotFoundError("Provider config not found")
+            resolved_provider = provider.provider  # type: ignore[assignment]
+            resolved_model = provider.model
+        else:
+            default_getter = getattr(self._provider_repo, "get_default", None)
+            if default_getter is not None:
+                try:
+                    default_prov = await default_getter(tenant_id=tenant_id)
+                except TypeError:
+                    default_prov = await default_getter()
+                if default_prov is not None:
+                    resolved_provider = default_prov.provider  # type: ignore[assignment]
+                    resolved_model = default_prov.model
+
+        effective_max_revisions = (
+            profile.max_revisions if profile is not None else self._max_revisions
+        )
+        payload_bytes = len(json.dumps(payload.input_payload, ensure_ascii=False).encode("utf-8"))
+        estimated_cost = estimate_max_run_cost_usd(
+            provider=resolved_provider,
+            model=resolved_model,
+            max_revisions=effective_max_revisions,
+            input_payload_bytes=payload_bytes,
+            default_floor_usd=self._default_estimated_cost_usd,
         )
         if (
             self._budget_ledger is None
@@ -106,16 +142,6 @@ class RunService:
                         f"for tenant '{tenant_id}' namespace '{payload.namespace}' "
                         f"(current=${spent:.4f}, estimated=${estimated_cost:.4f})"
                     )
-
-        if payload.provider_config_id is not None:
-            try:
-                provider = await self._provider_repo.get_by_id(
-                    payload.provider_config_id, tenant_id=tenant_id
-                )
-            except TypeError:
-                provider = await self._provider_repo.get_by_id(payload.provider_config_id)
-            if provider is None:
-                raise NotFoundError("Provider config not found")
 
         sanitized_payload, ingress_pii_flags = sanitize_payload_pii(payload.input_payload)
         if isinstance(sanitized_payload, dict):
