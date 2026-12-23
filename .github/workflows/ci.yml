@@ -42,7 +42,7 @@ jobs:
         run: uv run ruff format --check .
 
       - name: Run pytest suite (mocked LLMs & AWS, $0 cost)
-        run: uv run pytest -v
+        run: uv run pytest -v -m "not integration"
 
       - name: Smoke-test offline eval runner (mock mode)
         run: uv run python -m saddle.evals.run --mock
@@ -117,3 +117,6 @@ jobs:
                   print('Live readiness verified:', body)
           asyncio.run(main())
           "
+
+      - name: Run real Postgres+Redis integration tests (idempotency, checkpointer, HITL)
+        run: uv run pytest -v -m integration

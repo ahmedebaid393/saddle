@@ -18,10 +18,13 @@ class RunRepository:
         run_id: uuid.UUID,
         *,
         tenant_id: str | None = None,
+        fresh: bool = False,
     ) -> GovernanceRun | None:
         stmt = select(GovernanceRun).where(GovernanceRun.id == run_id)
         if tenant_id is not None:
             stmt = stmt.where(GovernanceRun.tenant_id == tenant_id)
+        if fresh:
+            stmt = stmt.execution_options(populate_existing=True)
         return await self._db.scalar(stmt)
 
     async def get_by_id_for_update(

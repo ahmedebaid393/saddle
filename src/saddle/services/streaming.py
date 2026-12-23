@@ -121,9 +121,13 @@ class RunStreamService:
                 last_sent_id = max(last_sent_id, int(event.id))
                 yield format_sse_frame(serialized)
 
-            # Re-check run status after replay: only close if the run is currently paused/done
-            # (historical waiting_approval from Pass 1 must not close a resumed Pass 2 stream).
-            refreshed = await self._run_reader.get_by_id(run_id)
+            # Re-check run status using a fresh DB read (bypassing SQLAlchemy identity map cache).
+            # Only close if the run is currently paused/done (historical waiting_approval from
+            # Pass 1 must not close a resumed Pass 2 stream).
+            try:
+                refreshed = await self._run_reader.get_by_id(run_id, fresh=True)  # type: ignore[call-arg]
+            except TypeError:
+                refreshed = await self._run_reader.get_by_id(run_id)
             if refreshed is not None and refreshed.status in TERMINAL_RUN_STATUSES:
                 tail = await self._run_reader.list_events_after(run_id, after_id=last_sent_id)
                 for event in tail:
