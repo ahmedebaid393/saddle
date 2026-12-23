@@ -15,7 +15,7 @@ services:
       timeout: 3s
       retries: 5
       start_period: 10s
-  
+
   redis:
     image: redis:7-alpine
     ports:
@@ -28,7 +28,7 @@ services:
       timeout: 3s
       retries: 5
       start_period: 10s
-  
+
   ollama:
     image: ollama/ollama:latest
     profiles: ["ai"]
@@ -45,6 +45,45 @@ services:
     environment:
       - AWS_EMULATOR_PORT=4566
       - RUST_LOG=info
+
+  api:
+    build: .
+    profiles: ["app"]
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-saddle}:${POSTGRES_PASSWORD:-saddle}@postgres:5432/${POSTGRES_DB:-saddle}
+      - REDIS_URL=redis://redis:6379/0
+      - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: >
+      sh -c "alembic upgrade head && uvicorn saddle.main:app --host 0.0.0.0 --port 8000"
+
+  worker:
+    build: .
+    profiles: ["app"]
+    env_file:
+      - .env
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-saddle}:${POSTGRES_PASSWORD:-saddle}@postgres:5432/${POSTGRES_DB:-saddle}
+      - REDIS_URL=redis://redis:6379/0
+      - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: ["arq", "saddle.worker.WorkerSettings"]
 
 volumes:
   postgres_data:

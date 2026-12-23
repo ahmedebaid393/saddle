@@ -1,73 +1,195 @@
-# Saddle
+# Saddle — Production AI Governance & Evaluation Runtime API
 
-**Saddle** is an open-source **AI Governance & Evaluation Runtime API** built with Python 3.12+ and FastAPI. It sits in front of LLM and agent workflows to enforce company policies, prevent hallucinations, gate risky actions behind **Human-in-the-Loop (HITL)** approval, persist crash-safe audit trails, and measure quality systematically with an offline evaluation suite.
+![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-Async-009688?logo=fastapi&logoColor=white)
+![LangGraph](https://img.shields.io/badge/LangGraph-Checkpointed_HITL-1C3C3C)
+![PydanticAI](https://img.shields.io/badge/PydanticAI-Multi--Provider_BYOK-E92063)
+![PostgreSQL + pgvector](https://img.shields.io/badge/PostgreSQL-17_%2B_pgvector-4169E1?logo=postgresql&logoColor=white)
+![Terraform + AWS Emulator](https://img.shields.io/badge/IaC-Terraform_%2B_aws--emulator-7B42BC?logo=terraform&logoColor=white)
+![Ruff](https://img.shields.io/badge/Lint-Ruff-D7FF64)
 
----
-
-## Planned Architecture & Capabilities
-
-- **Policy-Driven & Multi-Domain:** Generic runtime scoped by `namespace` (`PolicyProfile`), designed to ship with two seed packs:
-  - `support` — refund/PII policies with `lookup_order` and `issue_refund` tools
-  - `eng-ops` — release/runbook policies with `fetch_github_issue` and `toggle_feature_flag` tools
-- **BYOK + Free Local LLM Support:** Unified `PydanticAI` model factory supporting OpenAI, Anthropic, Gemini, and local Ollama (including encrypted per-provider API key storage in PostgreSQL).
-- **Hybrid Online Guardrails:**
-  - **Layer 1 (Fast/Local):** Deterministic PII regex, hard policy thresholds, and local PyTorch `sentence-transformers` semantic checks.
-  - **Layer 2 (Deep):** `PydanticAI` structured risk and hallucination/groundedness judge.
-- **Durable Execution & HITL:** FastAPI + ARQ async worker on Redis + PostgreSQL (`pgvector`), backed by LangGraph's async Postgres Checkpointer and `interrupt()` for `approve`, `reject`, and `revise` human decisions.
-- **Live Streaming & Audit Trail:** `GET /runs/{id}/stream` (SSE) replaying persisted `run_events` (`Last-Event-ID`) followed by live updates over Redis Pub/Sub.
-- **Offline Evaluation Suite:** Golden dataset across `support` and `eng-ops` measuring decision accuracy, latency, token cost, and `LLM-as-a-Judge` faithfulness/compliance scores.
-
-> For the full architecture, database schema, API contracts, and 4-phase roadmap, see [docs/implementation_plan.md](docs/implementation_plan.md).
+**Saddle** is a standalone, open-source **AI Governance, Guardrails, and Evaluation Runtime API** built in modern Python 3.12+. It sits in front of LLM and agent workflows to enforce company policies, prevent hallucinations and PII leaks, detect conflicting policies on ingestion, pause risky tool calls behind durable **Human-in-the-Loop (HITL)** approval, stream real-time audit events over **SSE**, archive high-risk alerts through an event-driven **AWS serverless pipeline (`aws/aws-emulator` + Terraform)**, and measure quality systematically with an offline **Evaluation Suite**.
 
 ---
 
-## Tech Stack
+## System Architecture
 
-- **Runtime & API:** Python 3.12+, `uv`, `FastAPI`, `Pydantic v2`, `pydantic-settings`, `SSE`
-- **Persistence & Queue:** Async `SQLAlchemy 2.0`, `Alembic`, `PostgreSQL` + `pgvector`, `Redis` + `ARQ`
-- **AI & Orchestration:** `LangGraph` (Postgres Checkpointer + `interrupt()`), `PydanticAI`, `sentence-transformers` (PyTorch)
-- **Quality & CI:** `ruff`, `pytest`, `pytest-asyncio`, `httpx`, Docker Compose, GitHub Actions
+```mermaid
+flowchart LR
+    Client["Client / Reviewer"] -->|"POST /runs (Idempotency-Key)\nPOST /runs/{id}/decision\nGET /runs/{id}/stream (SSE)\nPOST /policies/ingest & /resolve"| API["FastAPI API\n(routes -> services -> repos)"]
+    API -->|"Persist state & replay events"| PG[("PostgreSQL 17\n+ pgvector (HNSW)\n+ LangGraph Checkpoints")]
+    API -->|"Enqueue job / Subscribe SSE"| Redis[("Redis\nARQ Queue + Pub/Sub")]
+    Redis -->|"Dequeue run / resume job"| Worker["ARQ Async Worker"]
+    Worker -->|"Checkpoints, RAG & audit trail"| PG
+    Worker -->|"Publish live step events"| Redis
+    Worker -->|"Embeddings & L1 similarity"| LocalML["PyTorch\nsentence-transformers"]
+    Worker -->|"Structured generation & L2 judge"| LLM["PydanticAI Model Factory\n(OpenAI / Anthropic / Gemini / Ollama)"]
+    API & Worker -->|"Policy docs & eval reports (S3)\nMaster key (Secrets Manager)\nHITL & Block alerts (SNS)"| AWSEmulator["aws/aws-emulator (Terraform IaC)\nS3 · Secrets Manager · SNS -> SQS/DLQ -> Lambda -> CloudWatch"]
+```
 
----
+### LangGraph Governance State Machine
 
-## Current Repository Structure
-
-```text
-saddle/
-├── docs/
-│   └── implementation_plan.md   # Full architecture & 4-phase roadmap
-├── src/
-│   └── saddle/
-│       ├── __init__.py
-│       └── config.py            # Typed pydantic-settings configuration + get_settings()
-├── .env.example                 # Environment variable template
-├── .python-version              # Python 3.12
-└── pyproject.toml               # uv dependencies & ruff configuration
+```mermaid
+flowchart TD
+    Start(["Start / Resume"]) --> L1["Intake & Layer-1 Input Guardrail\nPII regex + Prompt-Injection similarity (~20ms, $0)"]
+    L1 -->|"Severe violation"| Block["Block, Audit Log & SNS Alert"]
+    L1 -->|"Safe"| RAG["Policy RAG Retrieval\npgvector (active policies) + sentence-transformers"]
+    RAG --> Draft["Structured Draft & Tool Proposal\n(PydanticAI + namespace-scoped tools)"]
+    Draft --> Judge["Hybrid Output & Risk Evaluator\nL1 hard thresholds/PII + L2 PydanticAI Judge"]
+    Judge -->|"Low risk & grounded"| Allow["Execute Safe Namespace Tools & Complete"]
+    Judge -->|"Policy violation"| Block
+    Judge -->|"Medium/High risk or low grounding"| HITL["LangGraph interrupt(): Waiting for Human + SNS Alert\n(POST /runs/{id}/decision)"]
+    HITL -->|"approve"| Allow
+    HITL -->|"reject"| Block
+    HITL -->|"revise (if revisions < max)"| Draft
+    Allow --> End(["Completed"])
+    Block --> End
 ```
 
 ---
 
-## Local Setup (Current)
+## Core Engineering Highlights
 
-1. **Install dependencies:**
-   ```bash
-   uv sync
-   ```
-2. **Create your local environment file:**
-   ```bash
-   cp .env.example .env
-   ```
-3. **Verify configuration & linting:**
-   ```bash
-   uv run python -c "from saddle.config import get_settings; print(get_settings())"
-   uv run ruff check . && uv run ruff format --check .
-   ```
+- **SOLID Layered Architecture:** Thin HTTP routes (`api/routes/`) → domain services (`services/`) → SQLAlchemy repositories (`repositories/`) + Pydantic v2 DTOs (`schemas/`), communicating via framework-agnostic domain exceptions (`exceptions.py`) and Python `Protocol` interfaces (Dependency Inversion).
+- **Multi-Provider BYOK + Free Local Ollama (`src/saddle/llm/`):** Unified `PydanticAI` Strategy Registry factory supporting **OpenAI, Anthropic, Gemini, and Ollama** with per-request `Provider` instances (zero `os.environ` mutation), Fernet-encrypted DB credentials (never returned in plaintext), and `RunMetricsAccumulator` for token/cost/latency tracking.
+- **Crash-Safe Durability & Race-Safe Idempotency:** Unique `Idempotency-Key` constraint + atomic `flush()`/`commit()` run+event creation, **ARQ** async worker, and **LangGraph `AsyncPostgresSaver`** checkpointing so mid-run crashes resume from the last completed node.
+- **Real-Time SSE Replay + Live Tailing (`GET /runs/{id}/stream`):** Subscribes to Redis Pub/Sub *before* replaying Postgres `run_events` (`Last-Event-ID`) and deduplicates by monotonic event ID—zero missed or duplicated events.
+- **Stateful 2-Step Policy Conflict Resolution (`POST /policies/ingest` & `/resolve`):** Uses `pgvector` HNSW cosine search + `PydanticAI` conflict detection (`contradiction | duplicate | overlap | no_conflict`). Conflicts return `409 Conflict` (`status="conflict_pending"`, excluded from active RAG) until resolved via `replace` (soft-archives old policy as `superseded`), `ignore` (`rejected`), or `keep_both` (`active`).
+- **Hybrid Guardrails (`src/saddle/guardrails/`):** Layer 1 blocks SSNs, Luhn-validated credit cards, secret tokens, and prompt injections in milliseconds at \$0 LLM cost and enforces hard namespace thresholds (`support` > \$50 HITL / > \$500 block; `eng-ops` production flag toggle HITL) that Layer 2 cannot downgrade.
+- **Local AWS Serverless Pipeline (`infra/terraform/` + `lambdas/audit_archiver/`):** Optional `aws/aws-emulator` Docker Compose profile provisioned declaratively via Terraform (`S3`, `Secrets Manager`, `SNS -> SQS (+DLQ) -> Python 3.12 Lambda`, `IAM`, `CloudWatch Logs`), isolated in `src/saddle/infra/aws.py` using `asyncio.to_thread`.
+- **Offline Evaluation Suite (`src/saddle/evals/`):** 26-case golden dataset across `support` and `eng-ops` measuring deterministic decision accuracy, `LLM-as-a-Judge` faithfulness & policy compliance, latency, and USD cost—exporting JSON & Markdown scorecards (archived to S3 when enabled).
 
 ---
 
-## Implementation Roadmap
+## API Reference
 
-- **Phase 1:** Project foundation (`uv`, `ruff`, `pydantic-settings`), FastAPI `/health`, Docker Compose (`pgvector` Postgres + Redis), async SQLAlchemy + Alembic, encrypted provider configs, and idempotent `POST /runs`. *(In progress)*
-- **Phase 2:** `PydanticAI` multi-provider factory, ARQ worker, LangGraph workflow with Postgres Checkpointer, namespace tools, and HITL `interrupt()` + `POST /runs/{id}/decision`.
-- **Phase 3:** SSE streaming (`run_events` replay + Redis Pub/Sub), `pgvector` + `sentence-transformers` policy RAG, and Hybrid Guardrails (L1 + L2).
-- **Phase 4:** Mocked `pytest` integration suite, structured JSON logging & metrics, offline `LLM-as-a-Judge` eval runner, and GitHub Actions CI.
+| Method & Path | Description |
+| :--- | :--- |
+| `GET /health` | Liveness + live PostgreSQL and Redis readiness probe |
+| `POST /providers` | Register encrypted BYOK (`openai`, `anthropic`, `gemini`) or `ollama` model config |
+| `GET /providers` | List configured providers (API keys always masked) |
+| `DELETE /providers/{id}` | Remove a provider config |
+| `POST /policies/ingest` | Chunk, embed (`pgvector`), archive raw doc to S3 (optional), and run conflict check (`201` or `409 Conflict`) |
+| `GET /policies` | List policies filtered by `namespace` and/or `status` |
+| `POST /policies/{id}/resolve` | Resolve `conflict_pending` policy via `replace`, `ignore`, or `keep_both` |
+| `POST /runs` | Idempotent (`Idempotency-Key`) governance run submission (`202 Accepted`) |
+| `GET /runs/{id}` | Fetch full run state, metrics, audit events, and human decisions |
+| `GET /runs/{id}/stream` | Server-Sent Events stream with `Last-Event-ID` Postgres replay + live Redis Pub/Sub |
+| `POST /runs/{id}/decision` | Submit HITL `approve`, `reject`, or `revise` (with feedback + `max_revisions` guard) |
+
+---
+
+## Quickstart
+
+### 1. Local Development (Free Local Ollama Default)
+```bash
+# Install dependencies (Python 3.12+ & uv)
+uv sync
+
+# Configure environment & generate Fernet master key
+cp .env.example .env
+uv run python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+# Paste the output into ENCRYPTION_KEY= in .env
+
+# Start PostgreSQL (pgvector) + Redis
+docker compose up -d
+
+# Apply Alembic database migrations
+uv run alembic upgrade head
+
+# Terminal 1: Start FastAPI API
+uv run uvicorn saddle.main:app --reload
+
+# Terminal 2: Start ARQ Async Worker
+uv run arq saddle.worker.WorkerSettings
+```
+
+Ensure Ollama is running locally (or via `docker compose --profile ai up -d`) with your default model pulled (default: `qwen2.5-coder:14b`):
+```bash
+ollama pull qwen2.5-coder:14b
+```
+
+### 2. Optional: Bring Your Own Key (BYOK)
+Register an OpenAI, Anthropic, or Gemini config via `POST /providers`—keys are Fernet-encrypted at rest and never returned in responses:
+```bash
+curl -X POST http://127.0.0.1:8000/providers \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "openai-default",
+    "provider": "openai",
+    "model": "gpt-4o-mini",
+    "api_key": "sk-...",
+    "is_default": true
+  }'
+```
+
+### 3. Optional: Local AWS (`aws/aws-emulator`) + Terraform IaC
+```bash
+docker compose --profile aws up -d
+cd infra/terraform
+terraform init
+terraform apply -auto-approve
+```
+Set `AWS_ENABLED=true` and paste the Terraform `sns_topic_arn` output into `.env` to activate S3 policy/eval archival, Secrets Manager fallback, and `SNS -> SQS (+DLQ) -> Lambda -> S3` governance alert archiving.
+
+### 4. End-to-End Demo & Offline Evals
+```bash
+# Run the full interactive demo against local API + Worker
+uv run python scripts/demo.py
+
+# Run the 26-case offline eval suite (deterministic $0 mock mode for CI)
+uv run python -m saddle.evals.run --mock
+
+# Run the offline eval suite against your live Ollama / BYOK provider
+uv run python -m saddle.evals.run
+```
+
+### 5. Full Containerized Stack
+```bash
+docker compose --profile app up -d --build
+```
+
+---
+
+## Verification & Quality Gates
+
+```bash
+uv run ruff check .
+uv run ruff format --check .
+uv run pytest -v
+```
+
+---
+
+## Repository Layout
+
+```text
+saddle/
+├── alembic/                   # Async SQLAlchemy migrations (including pgvector HNSW)
+├── infra/terraform/           # Declarative AWS IaC (S3, Secrets Manager, SNS, SQS+DLQ, IAM, Lambda, CloudWatch)
+├── lambdas/audit_archiver/    # Python 3.12 SQS->S3 Lambda with partial batch failure reporting
+├── scripts/demo.py            # Reproducible end-to-end demo runner
+├── seed/
+│   ├── support/               # Support refund & PII Markdown policy pack
+│   ├── eng-ops/               # Eng-Ops feature flag & incident runbook policy pack
+│   └── evals/                 # 26-case golden evaluation dataset
+├── src/saddle/
+│   ├── api/                   # Thin FastAPI routes, DI wiring, domain exception handlers
+│   ├── db/                    # Async SQLAlchemy 2.0 engine, session, ORM models
+│   ├── evals/                 # Offline eval runner + LLM-as-a-Judge scorecard exporter
+│   ├── graph/                 # LangGraph state machine, HITL interrupt(), Postgres checkpointer
+│   ├── guardrails/            # Hybrid Layer-1 local (PII/injection/thresholds) & Layer-2 LLM judge
+│   ├── infra/                 # Isolated boto3 AWS adapter (S3, Secrets Manager, SNS)
+│   ├── llm/                   # PydanticAI multi-provider factory, config resolver, metrics tracker
+│   ├── rag/                   # Chunker, PyTorch sentence-transformers embedder, pgvector retriever, conflict detector
+│   ├── repositories/          # SQLAlchemy persistence layer
+│   ├── schemas/               # Pydantic v2 DTOs
+│   ├── services/              # Business rules & SSE streaming service
+│   ├── tools/                 # Namespace-scoped support & eng-ops tools (real GitHub httpx client)
+│   ├── worker/                # ARQ tasks, job queue, event publisher, LangGraph run executor
+│   ├── config.py              # pydantic-settings typed configuration
+│   ├── exceptions.py          # Framework-agnostic domain exceptions
+│   ├── logging.py             # Structured JSON logging with contextvars run_id & PII redaction
+│   └── security.py            # Fernet encryption & secret masking
+└── tests/                     # Fast, $0-cost pytest + pytest-asyncio unit & integration test suite
+```

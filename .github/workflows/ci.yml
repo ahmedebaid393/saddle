@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    env:
+      ENCRYPTION_KEY: "ZYYtt7nbn1vqJ7eK8teSplsuTAIc1_y_YFTznqB8GvM="
+      PYDANTIC_AI_NO_BANNER: "1"
+      PYDANTIC_AI_NO_VERSION_CHECK: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Sync dependencies
+        run: uv sync --frozen
+
+      - name: Lint with Ruff
+        run: uv run ruff check .
+
+      - name: Check formatting with Ruff
+        run: uv run ruff format --check .
+
+      - name: Run pytest suite (mocked LLMs & AWS, $0 cost)
+        run: uv run pytest -v
+
+      - name: Smoke-test offline eval runner (mock mode)
+        run: uv run python -m saddle.evals.run --mock

@@ -1,7 +1,7 @@
 # Saddle — Production AI Governance & Evaluation Runtime
 
 ## Goal Description
-Build **Saddle** (`/Users/ahmed.ebid/Documents/projects/saddle`), a standalone, open-source **AI Governance & Guardrails Runtime API** with an automated offline **Evaluation Suite**.
+Build **Saddle** (`/Users/ahmed.ebid/Projects/saddle`), a standalone, open-source **AI Governance & Guardrails Runtime API** with an automated offline **Evaluation Suite**.
 
 Saddle sits in front of LLM/agent features to enforce company policies, prevent hallucinations, detect conflicting policies/facts on ingestion, gate risky actions behind **Human-in-the-Loop (HITL)** approval, persist crash-safe audit trails (including an event-driven local AWS serverless archive via `aws/aws-emulator` + Terraform), and measure quality systematically across prompt and model changes.
 
@@ -16,7 +16,7 @@ Saddle sits in front of LLM/agent features to enforce company policies, prevent 
 
 | Area | Decision |
 | :--- | :--- |
-| **Repo & Architecture** | `/Users/ahmed.ebid/Documents/projects/saddle` (`src/saddle/` layout, `uv`, `ruff`) using a **SOLID layered architecture**: `api/routes/` (thin HTTP) → `services/` (business rules + domain exceptions) → `repositories/` (SQLAlchemy) + `schemas/` (Pydantic v2 DTOs) |
+| **Repo & Architecture** | `/Users/ahmed.ebid/Projects/saddle` (`src/saddle/` layout, `uv`, `ruff`) using a **SOLID layered architecture**: `api/routes/` (thin HTTP) → `services/` (business rules + domain exceptions) → `repositories/` (SQLAlchemy) + `schemas/` (Pydantic v2 DTOs) |
 | **Multi-Domain Design** | Generic policy-driven engine scoped by `namespace` (`PolicyProfile`), seeded with two demo packs: `support` (refund/PII policies + `lookup_order`, `issue_refund`) and `eng-ops` (release/runbook policies + real `fetch_github_issue`, `toggle_feature_flag`) |
 | **LLM Providers (BYOK + Free Local)** | Unified `PydanticAI` model factory supporting **OpenAI, Anthropic, Gemini, and Ollama**. `.env` / Ollama defaults + encrypted per-provider configs stored in Postgres (`POST /providers`, Fernet-encrypted with an app secret, masked in API responses). Optional `ollama` Docker Compose profile (`profiles: [ai]`) + `host.docker.internal` |
 | **Durability & Execution** | **FastAPI** API + **ARQ** async worker on **Redis** + **PostgreSQL** (source of truth). Crash-safe via LangGraph Postgres Checkpointer, durable `run_events` table, and race-safe `Idempotency-Key` on `POST /runs` |
@@ -68,7 +68,7 @@ flowchart TD
 
 ## Proposed Project Structure & Core Entities
 
-### Repository Layout (`/Users/ahmed.ebid/Documents/projects/saddle`)
+### Repository Layout (`/Users/ahmed.ebid/Projects/saddle`)
 - `pyproject.toml` — `uv` dependencies, `ruff` & `pytest` configuration
 - `compose.yml` — `postgres` (`pgvector/pgvector:pg17`), `redis`, optional `ollama` (`profiles: [ai]`), optional `aws-emulator` (`profiles: [aws]`), and later `api` + `worker`
 - `.env.example` — config template (DB, Redis, app encryption secret, AWS emulator toggle/endpoint, default LLM provider/Ollama)
@@ -125,24 +125,24 @@ flowchart TD
 3. ✅ Implement `security.py` (Fernet encryption + key masking) and `provider_configs` CRUD endpoints (`POST / GET / DELETE /providers`).
 4. ✅ Build `governance_runs` & `run_events` models, race-safe idempotent `POST /runs` (`Idempotency-Key`), `GET /runs/{id}`, and refactor into SOLID layered architecture (`api/routes`, `schemas`, `services`, `repositories`, `exceptions`).
 
-### Phase 2: ARQ Worker, LangGraph State Machine, PydanticAI, HITL & Local AWS (`aws/aws-emulator`)
-5. Build the `PydanticAI` multi-provider model factory (OpenAI, Anthropic, Gemini, Ollama) with token/latency tracking and `.env`/DB config resolution.
-6. Set up the **ARQ** async worker (`worker/`) consuming queued runs from Redis and updating durable state in Postgres.
-7. Implement the **LangGraph** workflow (`Intake -> Draft -> Risk Judge -> Route`) backed by LangGraph's async Postgres Checkpointer so crashed runs resume from the last completed node.
-8. Add namespace-scoped agent tools (`lookup_order`, `issue_refund` for `support`; real `fetch_github_issue` via `httpx` + `toggle_feature_flag` for `eng-ops`).
-9. Add the **Human-in-the-Loop** `interrupt()` gate and `POST /runs/{id}/decision` (`approve`, `reject`, `revise` with `max_revisions` cap).
-10. Add **`aws/aws-emulator` + Terraform IaC**: `aws-emulator` service in `compose.yml` (`profiles: [aws]`), `infra/terraform/` provisioning `S3`, `Secrets Manager`, `SNS -> SQS (+DLQ) -> Python Lambda` (`lambdas/audit_archiver/`), `IAM`, and `CloudWatch Logs`, plus `src/saddle/infra/aws.py` (`boto3` adapter for Secrets Manager fallback + SNS alerts on `waiting_approval` / `blocked`).
+### Phase 2: ARQ Worker, LangGraph State Machine, PydanticAI, HITL & Local AWS (`aws/aws-emulator`) — ✅ Completed
+5. ✅ Build the `PydanticAI` multi-provider model factory (OpenAI, Anthropic, Gemini, Ollama) with token/latency tracking and `.env`/DB config resolution.
+6. ✅ Set up the **ARQ** async worker (`worker/`) consuming queued runs from Redis and updating durable state in Postgres.
+7. ✅ Implement the **LangGraph** workflow (`Intake -> Draft -> Risk Judge -> Route`) backed by LangGraph's async Postgres Checkpointer so crashed runs resume from the last completed node.
+8. ✅ Add namespace-scoped agent tools (`lookup_order`, `issue_refund` for `support`; real `fetch_github_issue` via `httpx` + `toggle_feature_flag` for `eng-ops`).
+9. ✅ Add the **Human-in-the-Loop** `interrupt()` gate and `POST /runs/{id}/decision` (`approve`, `reject`, `revise` with `max_revisions` cap).
+10. ✅ Add **`aws/aws-emulator` + Terraform IaC**: `aws-emulator` service in `compose.yml` (`profiles: [aws]`), `infra/terraform/` provisioning `S3`, `Secrets Manager`, `SNS -> SQS (+DLQ) -> Python Lambda` (`lambdas/audit_archiver/`), `IAM`, and `CloudWatch Logs`, plus `src/saddle/infra/aws.py` (`boto3` adapter for Secrets Manager fallback + SNS alerts on `waiting_approval` / `blocked`).
 
-### Phase 3: SSE Streaming, Local PyTorch RAG, Policy Conflict Resolution & Hybrid Guardrails
-11. Implement `GET /runs/{id}/stream` (SSE) combining durable Postgres `run_events` replay (`Last-Event-ID`) with live Redis Pub/Sub events.
-12. Enable `pgvector`, build local `sentence-transformers` (PyTorch) embedding + chunking pipeline (`POST /policies/ingest` + S3 raw doc archival), implement **Stateful 2-Step Policy/Fact Conflict Detection & Resolution** (`POST /policies/{id}/resolve` with `replace | ignore | keep_both`), and seed the `support` and `eng-ops` policy docs.
-13. Implement **Hybrid Guardrails**: Layer 1 fast local PII regex + prompt-injection semantic similarity + hard business thresholds, feeding into Layer 2 `PydanticAI` hallucination/groundedness & risk judge.
+### Phase 3: SSE Streaming, Local PyTorch RAG, Policy Conflict Resolution & Hybrid Guardrails — ✅ Completed
+11. ✅ Implement `GET /runs/{id}/stream` (SSE) combining durable Postgres `run_events` replay (`Last-Event-ID`) with live Redis Pub/Sub events.
+12. ✅ Enable `pgvector`, build local `sentence-transformers` (PyTorch) embedding + chunking pipeline (`POST /policies/ingest` + S3 raw doc archival), implement **Stateful 2-Step Policy/Fact Conflict Detection & Resolution** (`POST /policies/{id}/resolve` with `replace | ignore | keep_both`), and seed the `support` and `eng-ops` policy docs.
+13. ✅ Implement **Hybrid Guardrails**: Layer 1 fast local PII regex + prompt-injection semantic similarity + hard business thresholds, feeding into Layer 2 `PydanticAI` hallucination/groundedness & risk judge.
 
-### Phase 4: Testing, Offline Evals, Observability, Demo Video & Packaging
-14. Write unit & async API/worker/graph integration tests with `pytest`, `pytest-asyncio`, and `httpx` (all LLM & AWS calls mocked so CI runs fast and free).
-15. Add structured JSON logging (with `run_id` correlation), per-run token/cost/latency metrics, and crash-recovery idempotency tests.
-16. Create the golden dataset (25–30 test cases) and offline **Eval Runner** (`LLM-as-a-Judge` faithfulness/compliance rubric + deterministic decision accuracy + Markdown/JSON scorecard archived to S3 when enabled).
-17. Finalize multi-service `compose.yml`, add `.github/workflows/ci.yml` (`ruff` + `pytest`), rewrite an expressive, visual `README.md` (with BYOK, Ollama, and `aws/aws-emulator` quickstarts), and build `scripts/demo.py` + record a **60–90s end-to-end demo video** (`.mp4` + `.gif` preview embedded at the top of `README.md`).
+### Phase 4: Testing, Offline Evals, Observability, Demo Video & Packaging — ✅ Completed (Code & Automation)
+14. ✅ Write unit & async API/worker/graph integration tests with `pytest`, `pytest-asyncio`, and `httpx` (all LLM & AWS calls mocked so CI runs fast and free).
+15. ✅ Add structured JSON logging (with `run_id` correlation), per-run token/cost/latency metrics, and crash-recovery idempotency tests.
+16. ✅ Create the golden dataset (26 test cases) and offline **Eval Runner** (`LLM-as-a-Judge` faithfulness/compliance rubric + deterministic decision accuracy + Markdown/JSON scorecard archived to S3 when enabled).
+17. ✅ Finalize multi-service `Dockerfile` + `compose.yml`, add `.github/workflows/ci.yml` (`ruff` + `pytest` + eval smoke test), rewrite an expressive `README.md`, and build reproducible `scripts/demo.py` (ready to record the 60–90s demo video).
 
 ---
 
