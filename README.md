@@ -231,6 +231,15 @@ async def main():
 asyncio.run(main())
 ```
 
+### Step 6: Production Deployment & Documentation
+- **Production Compose:** Use [compose.prod.yml](compose.prod.yml) (enforces `AUTH_ENABLED=true`, private DB/Redis network, Redis `--requirepass`, and required secrets).
+- **Security & Operations Checklist:** See [docs/operations.md](docs/operations.md) (including `MultiFernet` key rotation & `scripts/load_test.py`).
+- **Reliability & SSE Contract:** See [docs/reliability.md](docs/reliability.md) (state transitions, idempotency, ordering, deduplication, and retention).
+- **Eval Regression Gate:**
+  ```bash
+  uv run python -m saddle.evals.run --mock --min-accuracy 0.95 --max-fnr 0.05
+  ```
+
 ---
 
 ## Troubleshooting

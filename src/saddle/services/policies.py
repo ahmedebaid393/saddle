@@ -1,3 +1,4 @@
+import asyncio
 import uuid
 from typing import Any
 
@@ -96,12 +97,13 @@ class PolicyService:
         if candidate_matches:
             model = await self._get_conflict_model(payload.provider_config_id)
             detector = PolicyConflictDetector(model)
-            report: ConflictReport = await detector.analyze(
-                namespace=payload.namespace,
-                candidate_title=payload.title,
-                candidate_content=payload.content,
-                similar_policies=list(candidate_matches.values()),
-            )
+            async with asyncio.timeout(60.0):
+                report: ConflictReport = await detector.analyze(
+                    namespace=payload.namespace,
+                    candidate_title=payload.title,
+                    candidate_content=payload.content,
+                    similar_policies=list(candidate_matches.values()),
+                )
             if report.classification != "no_conflict":
                 is_conflict = True
                 status = "conflict_pending"

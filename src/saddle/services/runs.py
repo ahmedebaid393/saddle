@@ -1,7 +1,7 @@
 import uuid
 
 from saddle.db.models import GovernanceRun, HumanDecision
-from saddle.exceptions import ConflictError, NotFoundError
+from saddle.exceptions import ConflictError, NotFoundError, RateLimitExceededError
 from saddle.infra.ratelimit import RateLimiter
 from saddle.repositories.profiles import PolicyProfileRepository
 from saddle.repositories.providers import ProviderRepository
@@ -66,19 +66,30 @@ class RunService:
             if existing is not None:
                 return RunResponse.model_validate(existing)
 
+        profile = None
+        if self._profile_repo is not None:
+            profile = await self._profile_repo.get_by_namespace(
+                payload.namespace, tenant_id=tenant_id
+            )
+
         if self._rate_limiter is not None:
-            rpm_limit = 60
-            if self._profile_repo is not None:
-                profile = await self._profile_repo.get_by_namespace(
-                    payload.namespace, tenant_id=tenant_id
-                )
-                if profile is not None:
-                    rpm_limit = profile.rate_limit_rpm
+            rpm_limit = profile.rate_limit_rpm if profile is not None else 60
             await self._rate_limiter.check_rate_limit(
                 tenant_id=tenant_id,
                 namespace=payload.namespace,
                 limit_rpm=rpm_limit,
             )
+
+        if profile is not None and profile.monthly_budget_usd is not None:
+            spend_getter = getattr(self._run_repo, "get_monthly_spend_usd", None)
+            if spend_getter is not None:
+                spent = await spend_getter(tenant_id=tenant_id, namespace=payload.namespace)
+                if spent >= profile.monthly_budget_usd:
+                    raise RateLimitExceededError(
+                        f"Monthly budget (${profile.monthly_budget_usd:.2f}) exceeded for "
+                        f"tenant '{tenant_id}' namespace '{payload.namespace}' "
+                        f"(current spend: ${spent:.4f})"
+                    )
 
         if payload.provider_config_id is not None:
             try:

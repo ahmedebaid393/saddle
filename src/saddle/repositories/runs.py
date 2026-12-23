@@ -1,7 +1,8 @@
 import uuid
+from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -198,3 +199,14 @@ class RunRepository:
             .order_by(HumanDecision.created_at.asc())
         )
         return list((await self._db.scalars(stmt)).all())
+
+    async def get_monthly_spend_usd(self, *, tenant_id: str, namespace: str) -> float:
+        now = datetime.now(UTC)
+        month_start = datetime(now.year, now.month, 1, tzinfo=UTC)
+        stmt = select(func.coalesce(func.sum(GovernanceRun.estimated_cost_usd), 0.0)).where(
+            GovernanceRun.tenant_id == tenant_id,
+            GovernanceRun.namespace == namespace,
+            GovernanceRun.created_at >= month_start,
+        )
+        total = await self._db.scalar(stmt)
+        return float(total or 0.0)
