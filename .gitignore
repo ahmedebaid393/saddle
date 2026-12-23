@@ -7,3 +7,9 @@ __pycache__/
 
 .DS_Store
 .vscode
+
+.terraform/
+*.tfstate
+*.tfstate.*
+infra/terraform/build/
+eval_reports/

@@ -30,6 +30,15 @@ class Settings(BaseSettings):
     anthropic_api_key: SecretStr | None = None
     github_token: SecretStr | None = None
 
+    aws_enabled: bool = False
+    aws_endpoint_url: str | None = "http://localhost:4566"
+    aws_region: str = "us-east-1"
+    aws_access_key_id: str = "test"
+    aws_secret_access_key: SecretStr = SecretStr("test")
+    aws_s3_bucket: str = "saddle-artifacts"
+    aws_sns_topic_arn: str | None = None
+    aws_encryption_secret_name: str | None = None
+
 
 @lru_cache
 def get_settings() -> Settings:

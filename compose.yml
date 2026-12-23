@@ -37,6 +37,15 @@ services:
     volumes:
       - ollama_data:/root/.ollama
 
+  aws-emulator:
+    image: public.ecr.aws/aws-emulator/aws-emulator:latest
+    profiles: ["aws"]
+    ports:
+      - "4566:4566"
+    environment:
+      - AWS_EMULATOR_PORT=4566
+      - RUST_LOG=info
+
 volumes:
   postgres_data:
   redis_data:

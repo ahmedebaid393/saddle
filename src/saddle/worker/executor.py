@@ -18,6 +18,7 @@ from saddle.graph import (
     ToolExecutorHook,
     build_governance_graph,
 )
+from saddle.infra.aws import AWSClientAdapter
 from saddle.llm import (
     LLMCallMetrics,
     RunMetricsAccumulator,
@@ -103,7 +104,7 @@ class LangGraphRunExecutor:
         self._tool_executor = tool_executor or create_default_tool_registry(
             github_token=github_token
         )
-        self._alert_notifier = alert_notifier
+        self._alert_notifier = alert_notifier or AWSClientAdapter(settings)
 
     async def _resolve_models(
         self, run: GovernanceRun
