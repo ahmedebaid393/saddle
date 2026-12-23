@@ -9,6 +9,7 @@ from redis.asyncio import Redis
 from saddle.config import get_settings
 from saddle.db.session import async_session_factory
 from saddle.graph.checkpointer import postgres_checkpointer
+from saddle.guardrails import Layer1InputGuardrail, Layer1OutputGuardrail
 from saddle.rag import PgVectorPolicyRetriever, get_default_embedder
 from saddle.repositories.policies import PolicyRepository
 from saddle.repositories.providers import ProviderRepository
@@ -58,7 +59,10 @@ async def execute_governance_run(ctx: dict[str, Any], run_id: str) -> dict[str, 
         provider_repo = ProviderRepository(session)
         policy_repo = PolicyRepository(session)
         publisher = RunEventPublisher(store=run_repo, bus=bus)
-        retriever = PgVectorPolicyRetriever(repo=policy_repo, embedder=get_default_embedder())
+        embedder = get_default_embedder()
+        retriever = PgVectorPolicyRetriever(repo=policy_repo, embedder=embedder)
+        input_guardrail = Layer1InputGuardrail(embedder=embedder)
+        output_guardrail = Layer1OutputGuardrail(embedder=embedder)
 
         executor_factory = ctx.get("executor_factory")
         if executor_factory is not None:
@@ -77,6 +81,8 @@ async def execute_governance_run(ctx: dict[str, Any], run_id: str) -> dict[str, 
                 settings=settings,
                 checkpointer=checkpointer,
                 policy_retriever=retriever,
+                input_guardrail=input_guardrail,
+                output_guardrail=output_guardrail,
             )
 
         updated = await executor.execute(parsed_run_id)
@@ -105,7 +111,10 @@ async def resume_governance_run(
             raise ValueError(f"HumanDecision {parsed_decision_id} not found")
 
         publisher = RunEventPublisher(store=run_repo, bus=bus)
-        retriever = PgVectorPolicyRetriever(repo=policy_repo, embedder=get_default_embedder())
+        embedder = get_default_embedder()
+        retriever = PgVectorPolicyRetriever(repo=policy_repo, embedder=embedder)
+        input_guardrail = Layer1InputGuardrail(embedder=embedder)
+        output_guardrail = Layer1OutputGuardrail(embedder=embedder)
         executor_factory = ctx.get("executor_factory")
         if executor_factory is not None:
             executor = executor_factory(
@@ -123,6 +132,8 @@ async def resume_governance_run(
                 settings=settings,
                 checkpointer=checkpointer,
                 policy_retriever=retriever,
+                input_guardrail=input_guardrail,
+                output_guardrail=output_guardrail,
             )
 
         updated = await executor.resume(
