@@ -87,26 +87,70 @@ async def test_health_service_reports_degraded_on_dependency_outage() -> None:
     assert result.redis == "error"
 
 
-async def test_redis_rate_limiter_failure_modes() -> None:
+async def test_redis_rate_limiter_failure_modes(caplog: pytest.LogCaptureFixture) -> None:
+    from redis.exceptions import AuthenticationError
+
+    from saddle.infra.ratelimit import RATE_LIMIT_ERRORS_TOTAL
+
     class _BrokenRedis:
+        def __init__(self, exc: Exception) -> None:
+            self._exc = exc
+
         async def incr(self, _key: str) -> int:
-            raise ConnectionError("Redis down")
+            raise self._exc
 
         async def expire(self, _key: str, _ttl: int) -> None:
             return None
 
-    # 1. Explicit fail_open allows requests
-    open_limiter = RedisRateLimiter(_BrokenRedis(), failure_mode="fail_open")  # type: ignore[arg-type]
+    transient_before = RATE_LIMIT_ERRORS_TOTAL.labels(
+        failure_mode="fail_open", error_kind="transient"
+    )._value.get()
+    config_before = RATE_LIMIT_ERRORS_TOTAL.labels(
+        failure_mode="fail_closed", error_kind="configuration"
+    )._value.get()
+
+    # 1. Explicit fail_open allows requests and tracks transient error metric
+    open_limiter = RedisRateLimiter(
+        _BrokenRedis(ConnectionError("Redis down")),  # type: ignore[arg-type]
+        failure_mode="fail_open",
+    )
     await open_limiter.check_rate_limit(tenant_id="acme", namespace="support", limit_rpm=1)
     await open_limiter.check_rate_limit(tenant_id="acme", namespace="support", limit_rpm=1)
+    assert (
+        RATE_LIMIT_ERRORS_TOTAL.labels(
+            failure_mode="fail_open", error_kind="transient"
+        )._value.get()
+        == transient_before + 2
+    )
 
-    # 2. Explicit fail_closed blocks immediately on Redis error
-    closed_limiter = RedisRateLimiter(_BrokenRedis(), failure_mode="fail_closed")  # type: ignore[arg-type]
-    with pytest.raises(RateLimitExceededError, match="failing closed"):
-        await closed_limiter.check_rate_limit(tenant_id="acme", namespace="support", limit_rpm=10)
+    # 2. Explicit fail_closed blocks on Redis error and logs permanent config errors at ERROR
+    with caplog.at_level("ERROR"):
+        closed_limiter = RedisRateLimiter(
+            _BrokenRedis(AuthenticationError("invalid password")),  # type: ignore[arg-type]
+            failure_mode="fail_closed",
+        )
+        with pytest.raises(RateLimitExceededError, match="failing closed"):
+            await closed_limiter.check_rate_limit(
+                tenant_id="acme", namespace="support", limit_rpm=10
+            )
+    assert (
+        RATE_LIMIT_ERRORS_TOTAL.labels(
+            failure_mode="fail_closed", error_kind="configuration"
+        )._value.get()
+        == config_before + 1
+    )
+    assert any("kind=configuration" in rec.getMessage() for rec in caplog.records)
 
-    # 3. Default local_fallback enforces bounded in-memory cap
-    fb_limiter = RedisRateLimiter(_BrokenRedis(), failure_mode="local_fallback")  # type: ignore[arg-type]
+    # 3. Unconfigured Redis client (None) with fail_closed also fails closed
+    none_closed = RedisRateLimiter(None, failure_mode="fail_closed")
+    with pytest.raises(RateLimitExceededError, match="unconfigured; failing closed"):
+        await none_closed.check_rate_limit(tenant_id="acme", namespace="support", limit_rpm=10)
+
+    # 4. Default local_fallback enforces bounded in-memory cap
+    fb_limiter = RedisRateLimiter(
+        _BrokenRedis(ConnectionError("Redis down")),  # type: ignore[arg-type]
+        failure_mode="local_fallback",
+    )
     await fb_limiter.check_rate_limit(tenant_id="acme", namespace="support", limit_rpm=1)
     with pytest.raises(RateLimitExceededError, match="local fallback"):
         await fb_limiter.check_rate_limit(tenant_id="acme", namespace="support", limit_rpm=1)

@@ -214,6 +214,7 @@ async def test_rbac_blocks_runner_from_admin_and_decision_and_stamps_reviewer() 
 
 async def test_one_time_bootstrap_key_disabled_after_admin_key_exists(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     import saddle.api.auth as auth_mod
     from saddle.exceptions import UnauthorizedError
@@ -255,7 +256,10 @@ async def test_one_time_bootstrap_key_disabled_after_admin_key_exists(
 
     # Once an active DB admin key exists -> one-time bootstrap key is REJECTED
     has_admin = True
-    with pytest.raises(UnauthorizedError, match="One-time bootstrap key is disabled"):
+    with (
+        caplog.at_level("WARNING"),
+        pytest.raises(UnauthorizedError, match="One-time bootstrap key is disabled"),
+    ):
         await auth_mod.get_auth_context(
             settings=one_time_settings,
             db=object(),  # type: ignore[arg-type]
@@ -263,16 +267,22 @@ async def test_one_time_bootstrap_key_disabled_after_admin_key_exists(
             authorization=None,
             x_tenant_id="acme",
         )
+    assert any("Rejected one-time ADMIN_BOOTSTRAP_KEY" in r.getMessage() for r in caplog.records)
 
-    # Explicit break_glass mode remains usable (and logs warning)
+    # Explicit break_glass mode remains usable AND emits warning audit log
+    caplog.clear()
     break_glass_settings = one_time_settings.model_copy(
         update={"admin_bootstrap_mode": "break_glass"}
     )
-    bg_ctx = await auth_mod.get_auth_context(
-        settings=break_glass_settings,
-        db=object(),  # type: ignore[arg-type]
-        x_api_key=bootstrap,
-        authorization=None,
-        x_tenant_id="acme",
-    )
+    with caplog.at_level("WARNING"):
+        bg_ctx = await auth_mod.get_auth_context(
+            settings=break_glass_settings,
+            db=object(),  # type: ignore[arg-type]
+            x_api_key=bootstrap,
+            authorization=None,
+            x_tenant_id="acme",
+        )
     assert bg_ctx.principal == "bootstrap-admin"
+    assert any(
+        "ADMIN_BOOTSTRAP_KEY used (mode=break_glass" in r.getMessage() for r in caplog.records
+    )

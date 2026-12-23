@@ -35,7 +35,7 @@ Saddle accepts comma-separated Fernet keys in `ENCRYPTION_KEY`:
   - Default `local_fallback`: falls back to a bounded per-process in-memory minute bucket so transient Redis errors do not disable rate limiting entirely.
   - `fail_closed`: rejects requests with HTTP 429 on Redis errors (strict security posture).
   - `fail_open`: allows requests on Redis errors (availability-first posture).
-  - Every fallback/error increments `saddle_rate_limit_errors_total` on `/metrics` — alert on any non-zero rate.
+  - Every fallback/error increments `saddle_rate_limit_errors_total{failure_mode, error_kind}` on `/metrics` (`error_kind="transient"` logged at `WARNING` for connection/timeout errors; `error_kind="configuration"` logged at `ERROR` for auth/config/unconfigured-client errors) — alert on any non-zero rate.
 - **LLM Conflict Detection:** Bounded with `asyncio.timeout(60.0)` inside `PolicyService.ingest()`.
 - **Worker Drain:** `compose.yml` and `compose.prod.yml` set `stop_grace_period: 30s` on the ARQ worker so in-flight LangGraph checkpoints commit before exit.
 
