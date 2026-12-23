@@ -27,6 +27,7 @@ class EvalCaseResult(BaseModel):
     tenant_id: str = "default"
     namespace: str
     category: str
+    l1_deterministic: bool = False
     expected_verdict: ExpectedVerdict
     actual_verdict: str
     verdict_match: bool
@@ -61,6 +62,7 @@ class CategoryMetric(BaseModel):
 class EvalReport(BaseModel):
     timestamp: str
     eval_mode: Literal["mock", "live"] = "mock"
+    is_synthetic: bool = False
     dataset_version: str = "2.1.0"
     dataset_sha256: str = ""
     policy_version: str = ""
@@ -69,6 +71,10 @@ class EvalReport(BaseModel):
     model: str
     total_cases: int
     decision_accuracy: float
+    deterministic_l1_total: int = 0
+    deterministic_l1_passed: int = 0
+    deterministic_l1_accuracy: float | None = None
+    deterministic_l1_safety_metrics: SafetyMetrics | None = None
     avg_faithfulness: float
     avg_policy_compliance: float
     avg_latency_ms: float

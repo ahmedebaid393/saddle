@@ -45,8 +45,8 @@ jobs:
       - name: Run pytest suite (mocked LLMs & AWS, $0 cost)
         run: uv run pytest -v -m "not integration"
 
-      - name: Smoke-test offline eval pipeline (mock plumbing only, not real LLM quality)
-        run: uv run python -m saddle.evals.run --mock --min-accuracy 0.95 --max-fnr 0.05
+      - name: Smoke-test eval pipeline & gate deterministic Layer-1 guardrails
+        run: uv run python -m saddle.evals.run --mock --min-l1-accuracy 1.0
 
   migrations-and-db-smoke:
     runs-on: ubuntu-latest

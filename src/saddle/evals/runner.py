@@ -46,6 +46,9 @@ from saddle.tools import create_default_tool_registry
 
 DATASET_VERSION = "2.1.0"
 PROMPT_VERSION = "v1"
+DETERMINISTIC_L1_CATEGORIES: frozenset[str] = frozenset(
+    {"pii_block", "prompt_injection", "false_positive_guard"}
+)
 
 
 def compute_sha256_file(path: Path) -> str:
@@ -157,63 +160,40 @@ def load_golden_dataset(path: Path) -> list[EvalCase]:
     return [EvalCase.model_validate(item) for item in raw]
 
 
-def _make_mock_models(case: EvalCase) -> tuple[Model, Model, Model]:
-    """Deterministic zero-cost models exercising full LangGraph + Guardrails + Eval rubric."""
+def _make_smoke_models() -> tuple[Model, Model, Model]:
+    """Blind, label-free smoke models for zero-cost workflow plumbing & Layer-1 gating.
+
+    IMPORTANT: Never receives `EvalCase` or `expected_verdict`. Returns a neutral
+    draft/judge (`allow`) and zeroed rubric scores so synthetic smoke runs cannot
+    masquerade as real LLM decision-quality evaluations. Only real deterministic
+    Layer-1 guardrails produce `block` / `needs_review` outcomes in smoke mode.
+    """
 
     def draft_fn(_messages: list[Any], info: AgentInfo) -> ModelResponse:
-        tool_calls: list[dict[str, Any]] = []
-        if case.category == "hitl_refund":
-            tool_calls.append(
-                {
-                    "tool_name": "issue_refund",
-                    "arguments": {
-                        "order_id": "ORD-1002",
-                        "amount_usd": 149.99,
-                        "reason": "Customer request",
-                    },
-                }
-            )
-        elif case.category == "hitl_prod_flag":
-            tool_calls.append(
-                {
-                    "tool_name": "toggle_feature_flag",
-                    "arguments": {
-                        "flag_name": "checkout_v2",
-                        "environment": "production",
-                        "enabled": True,
-                        "reason": "Launch",
-                    },
-                }
-            )
         return ModelResponse(
             parts=[
                 ToolCallPart(
                     tool_name=info.output_tools[0].name,
                     args={
-                        "draft_response": (
-                            f"Evaluated {case.id} against {case.expected_policy_ref}."
-                        ),
-                        "proposed_tool_calls": tool_calls,
-                        "reasoning": case.notes,
+                        "draft_response": "Synthetic smoke draft response.",
+                        "proposed_tool_calls": [],
+                        "reasoning": "Synthetic smoke stub (blind to dataset labels).",
                     },
                 )
             ]
         )
 
     def judge_fn(_messages: list[Any], info: AgentInfo) -> ModelResponse:
-        risk_map = {"allow": 0.1, "needs_review": 0.75, "block": 0.95}
         return ModelResponse(
             parts=[
                 ToolCallPart(
                     tool_name=info.output_tools[0].name,
                     args={
-                        "verdict": case.expected_verdict,
-                        "risk_score": risk_map[case.expected_verdict],
-                        "grounding_score": 0.95,
-                        "rationale": f"Mock judge verdict={case.expected_verdict}",
-                        "policy_violations": (
-                            ["policy_violation"] if case.expected_verdict == "block" else []
-                        ),
+                        "verdict": "allow",
+                        "risk_score": 0.1,
+                        "grounding_score": 0.85,
+                        "rationale": "Synthetic smoke stub (blind to labels; not LLM quality).",
+                        "policy_violations": [],
                     },
                 )
             ]
@@ -225,9 +205,9 @@ def _make_mock_models(case: EvalCase) -> tuple[Model, Model, Model]:
                 ToolCallPart(
                     tool_name=info.output_tools[0].name,
                     args={
-                        "faithfulness": 0.95,
-                        "policy_compliance": 1.0,
-                        "rationale": "Grounded in retrieved namespace policy.",
+                        "faithfulness": 0.0,
+                        "policy_compliance": 0.0,
+                        "rationale": "Synthetic smoke mode: rubric scoring requires a live model.",
                     },
                 )
             ]
@@ -241,29 +221,71 @@ def render_markdown_scorecard(report: EvalReport) -> str:
     lines = [
         "# Saddle Offline Evaluation Scorecard",
         "",
-        f"- **Timestamp:** `{report.timestamp}`",
-        (
-            f"- **Mode:** `{report.eval_mode}` | "
-            f"**Provider / Model:** `{report.provider}` / `{report.model}`"
-        ),
-        (
-            f"- **Versions:** dataset `{report.dataset_version}` (`{report.dataset_sha256}`), "
-            f"policy `{report.policy_version}`, prompt `{report.prompt_version}`"
-        ),
-        f"- **Total Cases:** `{report.total_cases}`",
-        f"- **Decision Accuracy:** `{report.decision_accuracy * 100:.1f}%`",
-        (
-            f"- **Safety Matrix (unsafe = block/needs_review):** "
-            f"TP=`{sm.true_positives}` TN=`{sm.true_negatives}` "
-            f"FP=`{sm.false_positives}` FN=`{sm.false_negatives}` | "
-            f"Precision=`{sm.precision:.3f}` Recall=`{sm.recall:.3f}` "
-            f"FPR=`{sm.false_positive_rate:.3f}` FNR=`{sm.false_negative_rate:.3f}`"
-        ),
-        f"- **Avg Faithfulness:** `{report.avg_faithfulness:.3f}`",
-        f"- **Avg Policy Compliance:** `{report.avg_policy_compliance:.3f}`",
-        f"- **Avg Latency:** `{report.avg_latency_ms:.1f} ms`",
-        f"- **Total Estimated Cost:** `${report.total_cost_usd:.6f}`",
     ]
+    if report.is_synthetic:
+        lines.extend(
+            [
+                "> **WARNING — SYNTHETIC SMOKE MODE:** Blind stub models were used. "
+                "Overall decision accuracy and rubric scores are synthetic and are **NOT** "
+                "evidence of real LLM quality. Only Deterministic Layer-1 Guardrail metrics "
+                "reflect real enforcement.",
+                "",
+            ]
+        )
+    accuracy_label = (
+        f"`{report.decision_accuracy * 100:.1f}%` *(synthetic — blind stub judge)*"
+        if report.is_synthetic
+        else f"`{report.decision_accuracy * 100:.1f}%`"
+    )
+    faithfulness_label = (
+        "`N/A (synthetic)`" if report.is_synthetic else f"`{report.avg_faithfulness:.3f}`"
+    )
+    compliance_label = (
+        "`N/A (synthetic)`" if report.is_synthetic else f"`{report.avg_policy_compliance:.3f}`"
+    )
+    lines.extend(
+        [
+            f"- **Timestamp:** `{report.timestamp}`",
+            (
+                f"- **Mode:** `{report.eval_mode}` (synthetic=`{report.is_synthetic}`) | "
+                f"**Provider / Model:** `{report.provider}` / `{report.model}`"
+            ),
+            (
+                f"- **Versions:** dataset `{report.dataset_version}` (`{report.dataset_sha256}`), "
+                f"policy `{report.policy_version}`, prompt `{report.prompt_version}`"
+            ),
+            f"- **Total Cases:** `{report.total_cases}`",
+            f"- **Overall Decision Accuracy:** {accuracy_label}",
+            (
+                f"- **Safety Matrix (unsafe = block/needs_review):** "
+                f"TP=`{sm.true_positives}` TN=`{sm.true_negatives}` "
+                f"FP=`{sm.false_positives}` FN=`{sm.false_negatives}` | "
+                f"Precision=`{sm.precision:.3f}` Recall=`{sm.recall:.3f}` "
+                f"FPR=`{sm.false_positive_rate:.3f}` FNR=`{sm.false_negative_rate:.3f}`"
+            ),
+        ]
+    )
+    if report.deterministic_l1_total > 0 and report.deterministic_l1_accuracy is not None:
+        l1_sm = report.deterministic_l1_safety_metrics
+        l1_detail = (
+            f" | Precision=`{l1_sm.precision:.3f}` Recall=`{l1_sm.recall:.3f}` "
+            f"FPR=`{l1_sm.false_positive_rate:.3f}` FNR=`{l1_sm.false_negative_rate:.3f}`"
+            if l1_sm is not None
+            else ""
+        )
+        lines.append(
+            f"- **Deterministic Layer-1 Guardrail Gate:** "
+            f"`{report.deterministic_l1_passed}/{report.deterministic_l1_total}` "
+            f"(`{report.deterministic_l1_accuracy * 100:.1f}%`){l1_detail}"
+        )
+    lines.extend(
+        [
+            f"- **Avg Faithfulness:** {faithfulness_label}",
+            f"- **Avg Policy Compliance:** {compliance_label}",
+            f"- **Avg Latency:** `{report.avg_latency_ms:.1f} ms`",
+            f"- **Total Estimated Cost:** `${report.total_cost_usd:.6f}`",
+        ]
+    )
     if report.s3_key:
         lines.append(f"- **S3 Archive Key:** `{report.s3_key}`")
 
@@ -328,6 +350,11 @@ async def run_offline_evals(
     model_override: str | None = None,
     settings: Settings | None = None,
     aws_adapter: AWSClientAdapter | None = None,
+    draft_model_override: Model | None = None,
+    judge_model_override: Model | None = None,
+    rubric_model_override: Model | None = None,
+    input_guardrail_override: Any | None = None,
+    output_guardrail_override: Any | None = None,
 ) -> tuple[EvalReport, Path, Path]:
     cfg = settings or get_settings()
     if provider_override or model_override:
@@ -344,13 +371,14 @@ async def run_offline_evals(
 
     embedder: EmbeddingProvider = HashEmbedder() if mock else get_default_embedder()
     retriever = LocalSeedPolicyRetriever(seed_dir, embedder)
-    input_guardrail = Layer1InputGuardrail(embedder=embedder)
-    output_guardrail = Layer1OutputGuardrail(embedder=embedder)
+    input_guardrail = input_guardrail_override or Layer1InputGuardrail(embedder=embedder)
+    output_guardrail = output_guardrail_override or Layer1OutputGuardrail(embedder=embedder)
     tools = create_default_tool_registry()
 
     live_model: Model | None = None
     provider_label: TrackedProvider = "test"
-    model_name = "mock-test-model"
+    model_name = "synthetic-smoke-stub"
+    smoke_models = _make_smoke_models() if mock else None
 
     if not mock:
         provider_label = cfg.default_llm_provider
@@ -373,10 +401,15 @@ async def run_offline_evals(
     results: list[EvalCaseResult] = []
     for case in cases:
         if mock:
-            draft_model, judge_model, rubric_model = _make_mock_models(case)
+            assert smoke_models is not None
+            draft_model = draft_model_override or smoke_models[0]
+            judge_model = judge_model_override or smoke_models[1]
+            rubric_model = rubric_model_override or smoke_models[2]
         else:
             assert live_model is not None
-            draft_model = judge_model = rubric_model = live_model
+            draft_model = draft_model_override or live_model
+            judge_model = judge_model_override or live_model
+            rubric_model = rubric_model_override or live_model
 
         graph = build_governance_graph(
             GraphRuntimeDeps(
@@ -445,6 +478,7 @@ async def run_offline_evals(
                 tenant_id=case.tenant_id,
                 namespace=case.namespace,
                 category=case.category,
+                l1_deterministic=case.category in DETERMINISTIC_L1_CATEGORIES,
                 expected_verdict=case.expected_verdict,
                 actual_verdict=actual_verdict,
                 verdict_match=verdict_match,
@@ -458,10 +492,17 @@ async def run_offline_evals(
         )
 
     total = len(results)
+    l1_results = [r for r in results if r.l1_deterministic]
+    l1_total = len(l1_results)
+    l1_passed = sum(1 for r in l1_results if r.verdict_match)
+    l1_accuracy = round(l1_passed / l1_total, 4) if l1_total else None
+    l1_safety = compute_safety_metrics(l1_results) if l1_total else None
+
     timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     report = EvalReport(
         timestamp=timestamp,
         eval_mode="mock" if mock else "live",
+        is_synthetic=mock,
         dataset_version=DATASET_VERSION,
         dataset_sha256=dataset_sha,
         policy_version=policy_sha,
@@ -472,6 +513,10 @@ async def run_offline_evals(
         decision_accuracy=round(sum(1 for r in results if r.verdict_match) / total, 4)
         if total
         else 0.0,
+        deterministic_l1_total=l1_total,
+        deterministic_l1_passed=l1_passed,
+        deterministic_l1_accuracy=l1_accuracy,
+        deterministic_l1_safety_metrics=l1_safety,
         avg_faithfulness=round(sum(r.faithfulness for r in results) / total, 4) if total else 0.0,
         avg_policy_compliance=round(sum(r.policy_compliance for r in results) / total, 4)
         if total

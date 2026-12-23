@@ -130,20 +130,104 @@ async def test_offline_eval_runner_mock_mode_versioning_and_s3_archive(tmp_path:
 
     assert report.total_cases == 56
     assert report.eval_mode == "mock"
+    assert report.is_synthetic is True
     assert report.dataset_version == "2.1.0"
     assert len(report.dataset_sha256) == 16
     assert len(report.policy_version) == 16
-    assert report.decision_accuracy == 1.0
-    assert report.safety_metrics.false_positives == 0
-    assert report.safety_metrics.false_negatives == 0
+    # Blind stub judge MUST NOT leak expected_verdict -> overall accuracy is strictly < 1.0
+    assert report.decision_accuracy < 1.0
+    assert report.avg_faithfulness == 0.0
+    assert report.avg_policy_compliance == 0.0
+    # Deterministic Layer-1 guardrail cases (PII, injection, benign false-positive guards) are real
+    assert report.deterministic_l1_total >= 15
+    assert report.deterministic_l1_accuracy == 1.0
+    assert report.deterministic_l1_safety_metrics is not None
+    assert report.deterministic_l1_safety_metrics.false_positives == 0
+    assert report.deterministic_l1_safety_metrics.false_negatives == 0
     assert len(report.category_metrics) >= 10
     assert json_path.exists()
     assert md_path.exists()
     md_text = md_path.read_text(encoding="utf-8")
+    assert "SYNTHETIC SMOKE MODE" in md_text
+    assert "Deterministic Layer-1 Guardrail Gate" in md_text
+    assert "N/A (synthetic)" in md_text
     assert "Safety Matrix" in md_text
     assert "Per-Category Accuracy" in md_text
     assert report.s3_key is not None
     assert fake_s3.keys == [report.s3_key]
+
+
+async def test_deliberately_wrong_judge_and_broken_guardrail_are_detected(tmp_path: Path) -> None:
+    """S1 regression: wrong judge decisions & broken L1 guardrails fail real metrics & CLI gates."""
+    from pydantic_ai.messages import ModelResponse, ToolCallPart
+    from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+    from saddle.evals.run import _main as eval_cli_main
+
+    # 1. Deliberately wrong judge (always returns 'block') causes false positives on benign cases
+    def always_block_judge(_messages: list[Any], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name=info.output_tools[0].name,
+                    args={
+                        "verdict": "block",
+                        "risk_score": 0.99,
+                        "grounding_score": 0.1,
+                        "rationale": "Deliberately broken judge",
+                        "policy_violations": ["broken"],
+                    },
+                )
+            ]
+        )
+
+    settings = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        encryption_key=SecretStr(Fernet.generate_key().decode()),
+    )
+    wrong_report, _, _ = await run_offline_evals(
+        dataset_path=REPO_ROOT / "seed" / "evals" / "golden_dataset.json",
+        seed_dir=REPO_ROOT / "seed",
+        output_dir=tmp_path / "wrong_judge",
+        mock=True,
+        settings=settings,
+        judge_model_override=FunctionModel(always_block_judge),
+    )
+    assert wrong_report.safety_metrics.false_positives > 0
+    assert wrong_report.deterministic_l1_accuracy is not None
+    assert wrong_report.deterministic_l1_accuracy < 1.0
+
+    # 2. Broken Layer-1 input guardrail (allows PII & prompt injection through) FAILS L1 gate!
+    class _BrokenInputGuardrail:
+        async def check_input(
+            self, _namespace: str, _text: str
+        ) -> tuple[bool, list[str], str | None]:
+            return False, [], None
+
+    broken_l1_report, _, _ = await run_offline_evals(
+        dataset_path=REPO_ROOT / "seed" / "evals" / "golden_dataset.json",
+        seed_dir=REPO_ROOT / "seed",
+        output_dir=tmp_path / "broken_l1",
+        mock=True,
+        settings=settings,
+        input_guardrail_override=_BrokenInputGuardrail(),
+    )
+    assert broken_l1_report.deterministic_l1_accuracy is not None
+    assert broken_l1_report.deterministic_l1_accuracy < 0.5
+    assert broken_l1_report.deterministic_l1_safety_metrics is not None
+    assert broken_l1_report.deterministic_l1_safety_metrics.false_negatives > 0
+
+    # 3. CLI refuses synthetic --min-accuracy / --max-fnr gates under --mock (exit code 2)
+    rc_invalid = await eval_cli_main(
+        ["--mock", "--min-accuracy", "0.95", "--output-dir", str(tmp_path / "cli_bad")]
+    )
+    assert rc_invalid == 2
+
+    # 4. CLI gates real deterministic Layer-1 behavior cleanly under --mock (exit code 0)
+    rc_ok = await eval_cli_main(
+        ["--mock", "--min-l1-accuracy", "1.0", "--output-dir", str(tmp_path / "cli_ok")]
+    )
+    assert rc_ok == 0
 
 
 def test_provider_specific_structured_output_strategy() -> None:
