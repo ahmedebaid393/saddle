@@ -81,36 +81,92 @@ flowchart TD
 
 ## Quickstart
 
-### 1. Local Development (Free Local Ollama Default)
+> **Instant Zero-Setup Verification (No Docker, No GPU, \$0):**
+> Want to verify the entire codebase in ~3 seconds before pulling any LLM?
+> ```bash
+> uv sync
+> uv run pytest -v
+> uv run python -m saddle.evals.run --mock
+> ```
+
+### Step 1: Common Setup (All Local Modes)
 ```bash
 # Install dependencies (Python 3.12+ & uv)
 uv sync
 
-# Configure environment & generate Fernet master key
+# Create .env & generate a Fernet master encryption key
 cp .env.example .env
 uv run python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 # Paste the output into ENCRYPTION_KEY= in .env
+```
 
-# Start PostgreSQL (pgvector) + Redis
+> **Model sizing note:** The default model is `qwen2.5-coder:14b` (~9–10 GB RAM, best structured-output accuracy). On an 8–16 GB laptop, switch to `DEFAULT_LLM_MODEL=qwen2.5:7b` in `.env` before starting Ollama.
+
+---
+
+### Step 2: Choose How to Run Saddle
+
+#### Option A — Local Dev + Host Ollama *(Recommended on macOS / Apple Silicon)*
+Host Ollama uses Apple Silicon Metal GPU acceleration and is much faster than CPU-only Docker.
+
+```bash
+# 1. Start PostgreSQL (pgvector) + Redis ONLY (do NOT add --profile ai)
 docker compose up -d
 
-# Apply Alembic database migrations
+# 2. Ensure host Ollama is running and has the default model
+ollama pull qwen2.5-coder:14b
+
+# 3. Apply Alembic migrations
 uv run alembic upgrade head
 
-# Terminal 1: Start FastAPI API
+# 4. Terminal 1 — FastAPI API
 uv run uvicorn saddle.main:app --reload
 
-# Terminal 2: Start ARQ Async Worker
+# 5. Terminal 2 — ARQ Async Worker
 uv run arq saddle.worker.WorkerSettings
 ```
 
-Ensure Ollama is running locally (or via `docker compose --profile ai up -d`) with your default model pulled (default: `qwen2.5-coder:14b`):
+#### Option B — Local Dev + Docker Ollama *(Zero Host Ollama Install)*
+The `ai` profile starts `saddle-ollama` **and** runs `saddle-ollama-pull` automatically to download `DEFAULT_LLM_MODEL` (persisted in the `ollama_data` volume so it only downloads once).
+
 ```bash
-ollama pull qwen2.5-coder:14b
+# 1. Stop host Ollama first if it's already listening on port 11434
+# 2. Start Postgres + Redis + Ollama (auto-pulls DEFAULT_LLM_MODEL)
+docker compose --profile ai up -d
+# Watch first-time model download progress:
+docker logs -f saddle-ollama-pull
+
+# 3. Apply Alembic migrations & run API/Worker on host (keep OLLAMA_BASE_URL=http://localhost:11434)
+uv run alembic upgrade head
+uv run uvicorn saddle.main:app --reload   # Terminal 1
+uv run arq saddle.worker.WorkerSettings   # Terminal 2
 ```
 
-### 2. Optional: Bring Your Own Key (BYOK)
-Register an OpenAI, Anthropic, or Gemini config via `POST /providers`—keys are Fernet-encrypted at rest and never returned in responses:
+> **macOS note:** Docker Desktop on Mac cannot pass through Metal GPU, so `saddle-ollama` runs on CPU inside Docker (slower for 14B models). Use **Option A** on Mac for best speed.
+
+#### Option C — Full Containerized Stack (`--profile app`)
+Run API, Worker, Postgres, Redis, and Ollama all in Docker:
+
+```bash
+# Point containerized API & Worker at the Docker Ollama service:
+#   OLLAMA_BASE_URL=http://ollama:11434
+# (Or leave http://host.docker.internal:11434 to use host Ollama instead.)
+
+docker compose --profile app --profile ai up -d --build
+docker logs -f saddle-ollama-pull   # wait for first-time model pull
+```
+
+| Mode | API / Worker | Ollama | `OLLAMA_BASE_URL` in `.env` |
+| :--- | :--- | :--- | :--- |
+| **Option A** | Host | Host | `http://localhost:11434` |
+| **Option B** | Host | Docker (`--profile ai`) | `http://localhost:11434` |
+| **Option C1** | Docker (`--profile app`) | Docker (`--profile ai`) | `http://ollama:11434` |
+| **Option C2** | Docker (`--profile app`) | Host | `http://host.docker.internal:11434` |
+
+---
+
+### Step 3: Optional — Bring Your Own Key (BYOK)
+Skip Ollama completely by registering an OpenAI, Anthropic, or Gemini config via `POST /providers`. Keys are Fernet-encrypted at rest and never returned in responses:
 ```bash
 curl -X POST http://127.0.0.1:8000/providers \
   -H "Content-Type: application/json" \
@@ -123,7 +179,7 @@ curl -X POST http://127.0.0.1:8000/providers \
   }'
 ```
 
-### 3. Optional: Local AWS (`aws/aws-emulator`) + Terraform IaC
+### Step 4: Optional — Local AWS (`aws/aws-emulator`) + Terraform IaC
 ```bash
 docker compose --profile aws up -d
 cd infra/terraform
@@ -132,9 +188,9 @@ terraform apply -auto-approve
 ```
 Set `AWS_ENABLED=true` and paste the Terraform `sns_topic_arn` output into `.env` to activate S3 policy/eval archival, Secrets Manager fallback, and `SNS -> SQS (+DLQ) -> Lambda -> S3` governance alert archiving.
 
-### 4. End-to-End Demo & Offline Evals
+### Step 5: Run the End-to-End Demo & Offline Evals
 ```bash
-# Run the full interactive demo against local API + Worker
+# Run the full interactive demo against the running API + Worker
 uv run python scripts/demo.py
 
 # Run the 26-case offline eval suite (deterministic $0 mock mode for CI)
@@ -144,10 +200,18 @@ uv run python -m saddle.evals.run --mock
 uv run python -m saddle.evals.run
 ```
 
-### 5. Full Containerized Stack
-```bash
-docker compose --profile app up -d --build
-```
+---
+
+## Troubleshooting
+
+- **`HTTP 500` on `/policies/ingest` or `model not found`:** If both host Ollama and Docker `saddle-ollama` exist, `saddle-ollama` may own port `11434` with an empty volume. Run `docker stop saddle-ollama` (to use host Ollama) or check `docker logs saddle-ollama-pull` (to confirm the model finished downloading into Docker).
+- **Verify which Ollama is answering on `:11434`:** `curl http://localhost:11434/api/tags` — confirm `DEFAULT_LLM_MODEL` appears in the JSON list.
+- **Re-run the demo cleanly from scratch:**
+  ```bash
+  docker exec saddle-postgres psql -U saddle -d saddle -c "TRUNCATE TABLE policy_chunks, policy_documents;"
+  uv run python scripts/demo.py
+  ```
+- **API/Worker in Docker can't reach Ollama:** Check the `OLLAMA_BASE_URL` table in Step 2 (`ollama:11434` for Docker Ollama vs `host.docker.internal:11434` for host Ollama).
 
 ---
 

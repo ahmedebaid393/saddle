@@ -39,6 +39,33 @@ services:
       - "11434:11434"
     volumes:
       - ollama_data:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  ollama-pull:
+    image: ollama/ollama:latest
+    container_name: saddle-ollama-pull
+    profiles: ["ai"]
+    depends_on:
+      ollama:
+        condition: service_healthy
+    environment:
+      - OLLAMA_HOST=http://ollama:11434
+      - MODEL=${DEFAULT_LLM_MODEL:-qwen2.5-coder:14b}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >
+        if ollama list | grep -q "^$${MODEL}"; then
+          echo "Model $${MODEL} already present in saddle-ollama.";
+        else
+          echo "Pulling $${MODEL} into saddle-ollama...";
+          ollama pull "$${MODEL}";
+        fi
+    restart: "no"
 
   aws-emulator:
     image: public.ecr.aws/aws-emulator/aws-emulator:latest
