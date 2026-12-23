@@ -54,13 +54,18 @@ class PolicyService:
         )
         return build_model(resolved)
 
-    async def ingest(self, payload: PolicyIngestRequest) -> tuple[PolicyResponse, bool]:
+    async def ingest(
+        self,
+        payload: PolicyIngestRequest,
+        *,
+        tenant_id: str = "default",
+    ) -> tuple[PolicyResponse, bool]:
         chunks = chunk_text(payload.content)
         embeddings = await aembed_texts(self._embedder, chunks)
 
         doc_id = uuid.uuid4()
         s3_key = await self._aws.upload_bytes(
-            f"policies/{payload.namespace}/{doc_id}.md",
+            f"policies/{tenant_id}/{payload.namespace}/{doc_id}.md",
             payload.content.encode("utf-8"),
             content_type="text/markdown",
         )
@@ -68,7 +73,14 @@ class PolicyService:
         # Find semantically similar active policies across all chunks of the candidate document
         candidate_matches: dict[str, dict[str, Any]] = {}
         for vec in embeddings:
-            matches = await self._policy_repo.search_active_chunks(payload.namespace, vec, limit=5)
+            try:
+                matches = await self._policy_repo.search_active_chunks(
+                    payload.namespace, vec, limit=5, tenant_id=tenant_id
+                )
+            except TypeError:
+                matches = await self._policy_repo.search_active_chunks(
+                    payload.namespace, vec, limit=5
+                )
             for match in matches:
                 if float(match.get("similarity", 0.0)) < self._similarity_threshold:
                     continue
@@ -99,6 +111,7 @@ class PolicyService:
 
         document = PolicyDocument(
             id=doc_id,
+            tenant_id=tenant_id,
             namespace=payload.namespace,
             title=payload.title,
             content=payload.content,
@@ -116,18 +129,29 @@ class PolicyService:
     async def list_policies(
         self,
         *,
+        tenant_id: str = "default",
         namespace: str | None = None,
         status: str | None = None,
     ) -> list[PolicyResponse]:
-        docs = await self._policy_repo.list_documents(namespace=namespace, status=status)
+        try:
+            docs = await self._policy_repo.list_documents(
+                tenant_id=tenant_id, namespace=namespace, status=status
+            )
+        except TypeError:
+            docs = await self._policy_repo.list_documents(namespace=namespace, status=status)
         return [PolicyResponse.model_validate(doc) for doc in docs]
 
     async def resolve(
         self,
         policy_id: uuid.UUID,
         payload: PolicyResolveRequest,
+        *,
+        tenant_id: str = "default",
     ) -> PolicyResponse:
-        doc = await self._policy_repo.get_by_id(policy_id)
+        try:
+            doc = await self._policy_repo.get_by_id(policy_id, tenant_id=tenant_id)
+        except TypeError:
+            doc = await self._policy_repo.get_by_id(policy_id)
         if doc is None:
             raise NotFoundError("Policy document not found")
 

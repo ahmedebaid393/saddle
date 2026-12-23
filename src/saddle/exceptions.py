@@ -12,3 +12,15 @@ class ConflictError(SaddleError):
 
 class ConfigurationError(SaddleError):
     """Raised when runtime configuration is missing or invalid."""
+
+
+class UnauthorizedError(SaddleError):
+    """Raised when authentication credentials are missing or invalid."""
+
+
+class ForbiddenError(SaddleError):
+    """Raised when an authenticated principal lacks required permissions."""
+
+
+class RateLimitExceededError(SaddleError):
+    """Raised when a tenant exceeds configured rate limits or spend budgets."""

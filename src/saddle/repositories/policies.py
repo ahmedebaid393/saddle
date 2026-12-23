@@ -12,16 +12,29 @@ class PolicyRepository:
     def __init__(self, db: AsyncSession) -> None:
         self._db = db
 
-    async def get_by_id(self, policy_id: uuid.UUID) -> PolicyDocument | None:
-        return await self._db.get(PolicyDocument, policy_id)
+    async def get_by_id(
+        self,
+        policy_id: uuid.UUID,
+        *,
+        tenant_id: str | None = None,
+    ) -> PolicyDocument | None:
+        stmt = select(PolicyDocument).where(PolicyDocument.id == policy_id)
+        if tenant_id is not None:
+            stmt = stmt.where(PolicyDocument.tenant_id == tenant_id)
+        return await self._db.scalar(stmt)
 
     async def list_documents(
         self,
         *,
+        tenant_id: str = "default",
         namespace: str | None = None,
         status: str | None = None,
     ) -> list[PolicyDocument]:
-        stmt = select(PolicyDocument).order_by(PolicyDocument.created_at.desc())
+        stmt = (
+            select(PolicyDocument)
+            .where(PolicyDocument.tenant_id == tenant_id)
+            .order_by(PolicyDocument.created_at.desc())
+        )
         if namespace is not None:
             stmt = stmt.where(PolicyDocument.namespace == namespace)
         if status is not None:
@@ -39,6 +52,7 @@ class PolicyRepository:
         for idx, (chunk_content, embedding) in enumerate(chunks):
             self._db.add(
                 PolicyChunk(
+                    tenant_id=document.tenant_id,
                     document_id=document.id,
                     namespace=document.namespace,
                     chunk_index=idx,
@@ -57,6 +71,7 @@ class PolicyRepository:
         query_embedding: list[float],
         *,
         limit: int = 5,
+        tenant_id: str = "default",
     ) -> list[dict[str, Any]]:
         distance = PolicyChunk.embedding.cosine_distance(query_embedding).label("distance")
         stmt = (
@@ -69,6 +84,7 @@ class PolicyRepository:
             )
             .join(PolicyDocument, PolicyChunk.document_id == PolicyDocument.id)
             .where(
+                PolicyDocument.tenant_id == tenant_id,
                 PolicyDocument.namespace == namespace,
                 PolicyDocument.status == "active",
             )
@@ -103,6 +119,7 @@ class PolicyRepository:
                 update(PolicyDocument)
                 .where(
                     PolicyDocument.id.in_(supersede_ids),
+                    PolicyDocument.tenant_id == doc.tenant_id,
                     PolicyDocument.namespace == doc.namespace,
                     PolicyDocument.status == "active",
                 )

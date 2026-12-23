@@ -13,15 +13,58 @@ class RunRepository:
     def __init__(self, db: AsyncSession) -> None:
         self._db = db
 
-    async def get_by_id(self, run_id: uuid.UUID) -> GovernanceRun | None:
-        return await self._db.get(GovernanceRun, run_id)
-
-    async def get_by_id_for_update(self, run_id: uuid.UUID) -> GovernanceRun | None:
-        stmt = select(GovernanceRun).where(GovernanceRun.id == run_id).with_for_update()
+    async def get_by_id(
+        self,
+        run_id: uuid.UUID,
+        *,
+        tenant_id: str | None = None,
+    ) -> GovernanceRun | None:
+        stmt = select(GovernanceRun).where(GovernanceRun.id == run_id)
+        if tenant_id is not None:
+            stmt = stmt.where(GovernanceRun.tenant_id == tenant_id)
         return await self._db.scalar(stmt)
 
-    async def get_by_idempotency_key(self, idempotency_key: str) -> GovernanceRun | None:
-        stmt = select(GovernanceRun).where(GovernanceRun.idempotency_key == idempotency_key)
+    async def get_by_id_for_update(
+        self,
+        run_id: uuid.UUID,
+        *,
+        tenant_id: str | None = None,
+    ) -> GovernanceRun | None:
+        stmt = select(GovernanceRun).where(GovernanceRun.id == run_id).with_for_update()
+        if tenant_id is not None:
+            stmt = stmt.where(GovernanceRun.tenant_id == tenant_id)
+        return await self._db.scalar(stmt)
+
+    async def list_runs(
+        self,
+        *,
+        tenant_id: str = "default",
+        namespace: str | None = None,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> list[GovernanceRun]:
+        stmt = (
+            select(GovernanceRun)
+            .where(GovernanceRun.tenant_id == tenant_id)
+            .order_by(GovernanceRun.created_at.desc())
+            .limit(limit)
+        )
+        if namespace is not None:
+            stmt = stmt.where(GovernanceRun.namespace == namespace)
+        if status is not None:
+            stmt = stmt.where(GovernanceRun.status == status)
+        return list((await self._db.scalars(stmt)).all())
+
+    async def get_by_idempotency_key(
+        self,
+        idempotency_key: str,
+        *,
+        tenant_id: str = "default",
+    ) -> GovernanceRun | None:
+        stmt = select(GovernanceRun).where(
+            GovernanceRun.tenant_id == tenant_id,
+            GovernanceRun.idempotency_key == idempotency_key,
+        )
         return await self._db.scalar(stmt)
 
     async def create_with_event(

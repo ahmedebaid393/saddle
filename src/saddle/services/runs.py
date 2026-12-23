@@ -29,18 +29,44 @@ class RunService:
         self._job_queue = job_queue
         self._max_revisions = max_revisions
 
+    async def _get_by_idempotency(self, key: str, tenant_id: str) -> GovernanceRun | None:
+        try:
+            return await self._run_repo.get_by_idempotency_key(key, tenant_id=tenant_id)
+        except TypeError:
+            return await self._run_repo.get_by_idempotency_key(key)
+
+    async def _get_run_scoped(
+        self, run_id: uuid.UUID, tenant_id: str, *, for_update: bool = False
+    ) -> GovernanceRun | None:
+        getter = (
+            getattr(self._run_repo, "get_by_id_for_update", self._run_repo.get_by_id)
+            if for_update
+            else self._run_repo.get_by_id
+        )
+        try:
+            return await getter(run_id, tenant_id=tenant_id)
+        except TypeError:
+            return await getter(run_id)
+
     async def create_run(
         self,
         payload: RunCreate,
         idempotency_key: str | None = None,
+        *,
+        tenant_id: str = "default",
     ) -> RunResponse:
         if idempotency_key is not None:
-            existing = await self._run_repo.get_by_idempotency_key(idempotency_key)
+            existing = await self._get_by_idempotency(idempotency_key, tenant_id)
             if existing is not None:
                 return RunResponse.model_validate(existing)
 
         if payload.provider_config_id is not None:
-            provider = await self._provider_repo.get_by_id(payload.provider_config_id)
+            try:
+                provider = await self._provider_repo.get_by_id(
+                    payload.provider_config_id, tenant_id=tenant_id
+                )
+            except TypeError:
+                provider = await self._provider_repo.get_by_id(payload.provider_config_id)
             if provider is None:
                 raise NotFoundError("Provider config not found")
 
@@ -52,6 +78,7 @@ class RunService:
             }
 
         run = GovernanceRun(
+            tenant_id=tenant_id,
             idempotency_key=idempotency_key,
             namespace=payload.namespace,
             provider_config_id=payload.provider_config_id,
@@ -69,7 +96,7 @@ class RunService:
             )
         except ConflictError:
             if idempotency_key is not None:
-                existing = await self._run_repo.get_by_idempotency_key(idempotency_key)
+                existing = await self._get_by_idempotency(idempotency_key, tenant_id)
                 if existing is not None:
                     return RunResponse.model_validate(existing)
             raise
@@ -79,8 +106,24 @@ class RunService:
 
         return RunResponse.model_validate(created)
 
-    async def get_run(self, run_id: uuid.UUID) -> RunDetailResponse:
-        run = await self._run_repo.get_by_id(run_id)
+    async def list_runs(
+        self,
+        *,
+        tenant_id: str = "default",
+        namespace: str | None = None,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> list[RunResponse]:
+        rows = await self._run_repo.list_runs(
+            tenant_id=tenant_id,
+            namespace=namespace,
+            status=status,
+            limit=limit,
+        )
+        return [RunResponse.model_validate(row) for row in rows]
+
+    async def get_run(self, run_id: uuid.UUID, *, tenant_id: str = "default") -> RunDetailResponse:
+        run = await self._get_run_scoped(run_id, tenant_id)
         if run is None:
             raise NotFoundError("Governance run not found")
 
@@ -96,9 +139,11 @@ class RunService:
         self,
         run_id: uuid.UUID,
         payload: HumanDecisionCreate,
+        *,
+        tenant_id: str = "default",
+        reviewer_override: str | None = None,
     ) -> HumanDecisionResponse:
-        getter = getattr(self._run_repo, "get_by_id_for_update", self._run_repo.get_by_id)
-        run = await getter(run_id)
+        run = await self._get_run_scoped(run_id, tenant_id, for_update=True)
         if run is None:
             raise NotFoundError("Governance run not found")
 
@@ -110,16 +155,17 @@ class RunService:
                 f"Maximum revisions ({self._max_revisions}) reached; approve or reject instead"
             )
 
+        reviewer_name = reviewer_override or payload.reviewer
         decision = HumanDecision(
             run_id=run_id,
-            reviewer=payload.reviewer,
+            reviewer=reviewer_name,
             action=payload.action,
             feedback=payload.feedback,
         )
         created = await self._run_repo.create_decision_with_event(
             decision,
             event_payload={
-                "reviewer": payload.reviewer,
+                "reviewer": reviewer_name,
                 "action": payload.action,
                 "feedback": payload.feedback,
             },

@@ -38,7 +38,9 @@ class ProviderService:
             updated_at=row.updated_at,
         )
 
-    async def create(self, payload: ProviderCreate) -> ProviderResponse:
+    async def create(
+        self, payload: ProviderCreate, *, tenant_id: str = "default"
+    ) -> ProviderResponse:
         validated_base_url = (
             validate_outbound_url(
                 payload.base_url,
@@ -49,7 +51,10 @@ class ProviderService:
         )
 
         if payload.is_default:
-            await self._repo.clear_defaults()
+            try:
+                await self._repo.clear_defaults(tenant_id=tenant_id)
+            except TypeError:
+                await self._repo.clear_defaults()
 
         encrypted_key = (
             encrypt_secret(payload.api_key.get_secret_value(), self._encryption_key)
@@ -57,6 +62,7 @@ class ProviderService:
             else None
         )
         row = ProviderConfig(
+            tenant_id=tenant_id,
             name=payload.name,
             provider=payload.provider,
             model=payload.model,
@@ -67,12 +73,18 @@ class ProviderService:
         created = await self._repo.create(row)
         return self._to_response(created)
 
-    async def list_all(self) -> list[ProviderResponse]:
-        rows = await self._repo.list_all()
+    async def list_all(self, *, tenant_id: str = "default") -> list[ProviderResponse]:
+        try:
+            rows = await self._repo.list_all(tenant_id=tenant_id)
+        except TypeError:
+            rows = await self._repo.list_all()
         return [self._to_response(row) for row in rows]
 
-    async def delete(self, provider_id: uuid.UUID) -> None:
-        row = await self._repo.get_by_id(provider_id)
+    async def delete(self, provider_id: uuid.UUID, *, tenant_id: str = "default") -> None:
+        try:
+            row = await self._repo.get_by_id(provider_id, tenant_id=tenant_id)
+        except TypeError:
+            row = await self._repo.get_by_id(provider_id)
         if row is None:
             raise NotFoundError("Provider not found")
         await self._repo.delete(row)

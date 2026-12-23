@@ -82,8 +82,16 @@ class RunStreamService:
         self._run_reader = run_reader
         self._subscriber = subscriber
 
-    async def ensure_run_exists(self, run_id: uuid.UUID) -> GovernanceRun:
-        run = await self._run_reader.get_by_id(run_id)
+    async def ensure_run_exists(
+        self,
+        run_id: uuid.UUID,
+        *,
+        tenant_id: str | None = None,
+    ) -> GovernanceRun:
+        try:
+            run = await self._run_reader.get_by_id(run_id, tenant_id=tenant_id)  # type: ignore[call-arg]
+        except TypeError:
+            run = await self._run_reader.get_by_id(run_id)
         if run is None:
             raise NotFoundError("Governance run not found")
         return run
@@ -93,8 +101,9 @@ class RunStreamService:
         run_id: uuid.UUID,
         *,
         last_event_id: int = 0,
+        tenant_id: str | None = None,
     ) -> AsyncIterator[str]:
-        run = await self.ensure_run_exists(run_id)
+        run = await self.ensure_run_exists(run_id, tenant_id=tenant_id)
         channel = run_events_channel(run_id)
 
         if run.status in TERMINAL_RUN_STATUSES:

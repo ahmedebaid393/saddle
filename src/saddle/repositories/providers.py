@@ -12,10 +12,13 @@ class ProviderRepository:
     def __init__(self, db: AsyncSession) -> None:
         self._db = db
 
-    async def clear_defaults(self) -> None:
+    async def clear_defaults(self, *, tenant_id: str = "default") -> None:
         await self._db.execute(
             update(ProviderConfig)
-            .where(ProviderConfig.is_default.is_(True))
+            .where(
+                ProviderConfig.tenant_id == tenant_id,
+                ProviderConfig.is_default.is_(True),
+            )
             .values(is_default=False)
         )
 
@@ -29,17 +32,36 @@ class ProviderRepository:
         await self._db.refresh(provider)
         return provider
 
-    async def list_all(self) -> list[ProviderConfig]:
-        stmt = select(ProviderConfig).order_by(ProviderConfig.created_at.desc())
+    async def list_all(self, *, tenant_id: str = "default") -> list[ProviderConfig]:
+        stmt = (
+            select(ProviderConfig)
+            .where(ProviderConfig.tenant_id == tenant_id)
+            .order_by(ProviderConfig.created_at.desc())
+        )
         return list((await self._db.scalars(stmt)).all())
 
-    async def get_by_id(self, provider_id: uuid.UUID) -> ProviderConfig | None:
-        return await self._db.get(ProviderConfig, provider_id)
+    async def get_by_id(
+        self,
+        provider_id: uuid.UUID,
+        *,
+        tenant_id: str | None = None,
+    ) -> ProviderConfig | None:
+        stmt = select(ProviderConfig).where(ProviderConfig.id == provider_id)
+        if tenant_id is not None:
+            stmt = stmt.where(ProviderConfig.tenant_id == tenant_id)
+        return await self._db.scalar(stmt)
 
     async def delete(self, provider: ProviderConfig) -> None:
         await self._db.delete(provider)
         await self._db.commit()
 
-    async def get_default(self) -> ProviderConfig | None:
-        stmt = select(ProviderConfig).where(ProviderConfig.is_default.is_(True)).limit(1)
+    async def get_default(self, *, tenant_id: str = "default") -> ProviderConfig | None:
+        stmt = (
+            select(ProviderConfig)
+            .where(
+                ProviderConfig.tenant_id == tenant_id,
+                ProviderConfig.is_default.is_(True),
+            )
+            .limit(1)
+        )
         return (await self._db.scalars(stmt)).first()

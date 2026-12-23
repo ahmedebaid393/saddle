@@ -9,10 +9,13 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
+    UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -20,11 +23,41 @@ from sqlalchemy.orm import Mapped, mapped_column
 from saddle.db.base import Base
 
 
-class ProviderConfig(Base):
-    __tablename__ = "provider_configs"
+class ApiKey(Base):
+    __tablename__ = "api_keys"
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    name: Mapped[str] = mapped_column(String(100), unique=True, nullable=False)
+    tenant_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    key_prefix: Mapped[str] = mapped_column(String(24), nullable=False)
+    key_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    role: Mapped[str] = mapped_column(String(24), nullable=False, default="runner")
+    is_active: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default="true", nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ProviderConfig(Base):
+    __tablename__ = "provider_configs"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "name", name="uq_provider_configs_tenant_name"),
+        Index(
+            "ix_provider_configs_single_default_per_tenant",
+            "tenant_id",
+            unique=True,
+            postgresql_where=text("is_default = true"),
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[str] = mapped_column(
+        String(64), default="default", server_default="default", nullable=False, index=True
+    )
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
     provider: Mapped[str] = mapped_column(String(32), nullable=False)
     model: Mapped[str] = mapped_column(String(120), nullable=False)
     base_url: Mapped[str | None] = mapped_column(String(255), nullable=True)
@@ -42,11 +75,17 @@ class ProviderConfig(Base):
 
 class GovernanceRun(Base):
     __tablename__ = "governance_runs"
+    __table_args__ = (
+        UniqueConstraint(
+            "tenant_id", "idempotency_key", name="uq_governance_runs_tenant_idempotency"
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    idempotency_key: Mapped[str | None] = mapped_column(
-        String(128), unique=True, nullable=True, index=True
+    tenant_id: Mapped[str] = mapped_column(
+        String(64), default="default", server_default="default", nullable=False, index=True
     )
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
     namespace: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     provider_config_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
@@ -114,6 +153,9 @@ class PolicyDocument(Base):
     __tablename__ = "policy_documents"
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[str] = mapped_column(
+        String(64), default="default", server_default="default", nullable=False, index=True
+    )
     namespace: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     title: Mapped[str] = mapped_column(String(200), nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
@@ -142,6 +184,9 @@ class PolicyChunk(Base):
     __tablename__ = "policy_chunks"
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[str] = mapped_column(
+        String(64), default="default", server_default="default", nullable=False, index=True
+    )
     document_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("policy_documents.id", ondelete="CASCADE"),

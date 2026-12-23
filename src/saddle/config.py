@@ -19,6 +19,8 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379/0"
 
     encryption_key: SecretStr
+    auth_enabled: bool = False
+    admin_bootstrap_key: SecretStr | None = None
 
     default_llm_provider: ProviderType = "ollama"
     default_llm_model: str = "qwen2.5-coder:14b"
