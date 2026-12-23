@@ -1,5 +1,8 @@
+import asyncio
+import contextlib
 import logging
 import uuid
+from collections.abc import Awaitable
 from typing import Any, Literal, Protocol
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -120,6 +123,39 @@ class LangGraphRunExecutor:
         )
         self._alert_notifier = alert_notifier or AWSClientAdapter(settings)
 
+    async def _run_with_heartbeat(
+        self,
+        run_id: uuid.UUID,
+        coro: Awaitable[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Periodically renew the run's budget reservation while graph execution is in flight."""
+        renew_fn = (
+            getattr(self._budget_ledger, "renew_reservation", None)
+            if self._budget_ledger is not None
+            else None
+        )
+        if renew_fn is None:
+            return await coro
+
+        ttl = max(3, int(self._settings.budget_reservation_ttl_seconds))
+        interval = max(1.0, ttl / 3.0)
+
+        async def _heartbeat() -> None:
+            while True:
+                await asyncio.sleep(interval)
+                try:
+                    await renew_fn(run_id, ttl_seconds=ttl)
+                except Exception:
+                    logger.warning("Failed to renew budget reservation heartbeat", exc_info=True)
+
+        hb_task = asyncio.create_task(_heartbeat())
+        try:
+            return await coro
+        finally:
+            hb_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await hb_task
+
     async def _resolve_models(
         self, run: GovernanceRun
     ) -> tuple[Model, Model, TrackedProvider, str]:
@@ -199,6 +235,12 @@ class LangGraphRunExecutor:
                 output_tokens=accumulator.output_tokens,
                 cost_usd=accumulator.estimated_cost_usd,
             )
+            if self._budget_ledger is not None:
+                renew_fn = getattr(self._budget_ledger, "renew_reservation", None)
+                if renew_fn is not None:
+                    await renew_fn(
+                        run_id, ttl_seconds=self._settings.budget_reservation_ttl_seconds
+                    )
             await self._publisher.emit(
                 run_id,
                 event_type="run.waiting_approval",
@@ -276,6 +318,12 @@ class LangGraphRunExecutor:
 
             logger.info("Executing governance run in namespace=%s", run.namespace)
             await self._run_store.update_run(run_id, status="running")
+            if self._budget_ledger is not None:
+                renew_fn = getattr(self._budget_ledger, "renew_reservation", None)
+                if renew_fn is not None:
+                    await renew_fn(
+                        run_id, ttl_seconds=self._settings.budget_reservation_ttl_seconds
+                    )
             await self._publisher.emit(
                 run_id,
                 event_type="run.started",
@@ -310,7 +358,9 @@ class LangGraphRunExecutor:
                         revision_count=run.revision_count,
                     )
 
-                result_state: dict[str, Any] = await graph.ainvoke(graph_input, config=config)
+                result_state = await self._run_with_heartbeat(
+                    run_id, graph.ainvoke(graph_input, config=config)
+                )
                 return await self._persist_graph_outcome(run_id, run.namespace, result_state)
             except Exception as exc:
                 logger.exception("Governance run failed: %s", exc)
@@ -319,6 +369,9 @@ class LangGraphRunExecutor:
                     status="failed",
                     final_output={"error": str(exc)},
                 )
+                if self._budget_ledger is not None:
+                    with contextlib.suppress(Exception):
+                        await self._budget_ledger.release_run(run_id)
                 await self._publisher.emit(
                     run_id,
                     event_type="run.failed",
@@ -341,15 +394,23 @@ class LangGraphRunExecutor:
                 raise ValueError(f"Governance run {run_id} not found")
 
             logger.info("Resuming governance run with action=%s reviewer=%s", action, reviewer)
-            await self._run_store.update_run(run_id, status="running")
-            await self._publisher.emit(
-                run_id,
-                event_type="run.resumed",
-                node_name="worker",
-                payload={"action": action, "reviewer": reviewer},
-            )
-
             try:
+                if self._budget_ledger is not None and action in ("approve", "revise"):
+                    ensure_fn = getattr(self._budget_ledger, "ensure_active_reservation", None)
+                    if ensure_fn is not None:
+                        await ensure_fn(
+                            run_id,
+                            require_present=False,
+                            ttl_seconds=self._settings.budget_reservation_ttl_seconds,
+                        )
+                await self._run_store.update_run(run_id, status="running")
+                await self._publisher.emit(
+                    run_id,
+                    event_type="run.resumed",
+                    node_name="worker",
+                    payload={"action": action, "reviewer": reviewer},
+                )
+
                 draft_model, judge_model, provider_label, model_name = await self._resolve_models(
                     run
                 )
@@ -363,7 +424,9 @@ class LangGraphRunExecutor:
                 resume_cmd = Command(
                     resume={"action": action, "reviewer": reviewer, "feedback": feedback}
                 )
-                result_state: dict[str, Any] = await graph.ainvoke(resume_cmd, config=config)
+                result_state = await self._run_with_heartbeat(
+                    run_id, graph.ainvoke(resume_cmd, config=config)
+                )
                 return await self._persist_graph_outcome(run_id, run.namespace, result_state)
             except Exception as exc:
                 logger.exception("Governance run resume failed: %s", exc)
@@ -372,6 +435,9 @@ class LangGraphRunExecutor:
                     status="failed",
                     final_output={"error": str(exc)},
                 )
+                if self._budget_ledger is not None:
+                    with contextlib.suppress(Exception):
+                        await self._budget_ledger.release_run(run_id)
                 await self._publisher.emit(
                     run_id,
                     event_type="run.failed",

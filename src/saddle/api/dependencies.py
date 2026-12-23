@@ -95,6 +95,7 @@ def get_run_service(
         budget_ledger=BudgetReservationRepository(db),
         default_estimated_cost_usd=settings.default_estimated_run_cost_usd,
         budget_reservation_ttl_seconds=settings.budget_reservation_ttl_seconds,
+        budget_abandoned_run_ttl_seconds=settings.budget_abandoned_run_ttl_seconds,
         default_llm_provider=settings.default_llm_provider,
         default_llm_model=settings.default_llm_model,
     )

@@ -33,6 +33,7 @@ class RunService:
         budget_ledger: BudgetLedger | None = None,
         default_estimated_cost_usd: float = 0.05,
         budget_reservation_ttl_seconds: int = 900,
+        budget_abandoned_run_ttl_seconds: int = 86_400,
         default_llm_provider: TrackedProvider = "ollama",
         default_llm_model: str = "qwen2.5-coder:14b",
     ) -> None:
@@ -45,6 +46,7 @@ class RunService:
         self._budget_ledger = budget_ledger
         self._default_estimated_cost_usd = default_estimated_cost_usd
         self._budget_reservation_ttl_seconds = budget_reservation_ttl_seconds
+        self._budget_abandoned_run_ttl_seconds = budget_abandoned_run_ttl_seconds
         self._default_llm_provider: TrackedProvider = default_llm_provider
         self._default_llm_model = default_llm_model
 
@@ -190,6 +192,7 @@ class RunService:
                     estimated_usd=estimated_cost,
                     monthly_budget_usd=profile.monthly_budget_usd,
                     ttl_seconds=self._budget_reservation_ttl_seconds,
+                    abandoned_after_seconds=self._budget_abandoned_run_ttl_seconds,
                 )
             except RateLimitExceededError:
                 delete_fn = getattr(self._run_repo, "delete", None)
@@ -250,6 +253,22 @@ class RunService:
             raise ConflictError(
                 f"Maximum revisions ({self._max_revisions}) reached; approve or reject instead"
             )
+
+        if self._budget_ledger is not None and payload.action in ("approve", "revise"):
+            profile = None
+            if self._profile_repo is not None:
+                profile = await self._profile_repo.get_by_namespace(
+                    run.namespace, tenant_id=tenant_id
+                )
+            ensure_fn = getattr(self._budget_ledger, "ensure_active_reservation", None)
+            if ensure_fn is not None:
+                await ensure_fn(
+                    run_id,
+                    require_present=(
+                        profile is not None and profile.monthly_budget_usd is not None
+                    ),
+                    ttl_seconds=self._budget_reservation_ttl_seconds,
+                )
 
         reviewer_name = reviewer_override or payload.reviewer
         decision = HumanDecision(

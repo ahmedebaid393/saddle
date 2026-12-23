@@ -2,11 +2,15 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Protocol
 
-from sqlalchemy import case, func, select, update
+from sqlalchemy import and_, case, exists, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from saddle.db.models import BudgetReservation, PolicyProfile
+from saddle.db.models import BudgetReservation, GovernanceRun, PolicyProfile
 from saddle.exceptions import RateLimitExceededError
+
+ACTIVE_RUN_STATUSES = ("queued", "running", "waiting_approval")
+RELEASABLE_TERMINAL_RUN_STATUSES = ("failed", "cancelled")
+DEFAULT_ABANDONED_RUN_TTL_SECONDS = 86_400
 
 
 def current_billing_period(now: datetime | None = None) -> str:
@@ -24,7 +28,23 @@ class BudgetLedger(Protocol):
         estimated_usd: float,
         monthly_budget_usd: float,
         ttl_seconds: int = 900,
+        abandoned_after_seconds: int = DEFAULT_ABANDONED_RUN_TTL_SECONDS,
     ) -> BudgetReservation: ...
+
+    async def renew_reservation(
+        self,
+        run_id: uuid.UUID,
+        *,
+        ttl_seconds: int = 900,
+    ) -> BudgetReservation | None: ...
+
+    async def ensure_active_reservation(
+        self,
+        run_id: uuid.UUID,
+        *,
+        require_present: bool = False,
+        ttl_seconds: int = 900,
+    ) -> BudgetReservation | None: ...
 
     async def reconcile_run(
         self,
@@ -42,13 +62,52 @@ class BudgetReservationRepository:
     def __init__(self, db: AsyncSession) -> None:
         self._db = db
 
-    async def expire_stale(self, *, now: datetime | None = None) -> int:
+    async def expire_stale(
+        self,
+        *,
+        now: datetime | None = None,
+        abandoned_after_seconds: int = DEFAULT_ABANDONED_RUN_TTL_SECONDS,
+    ) -> int:
+        """Release reservations only when safe with respect to GovernanceRun lifecycle.
+
+        - Runs in `failed` or `cancelled` status release immediately.
+        - Orphaned reservations (no matching GovernanceRun row) release immediately.
+        - Active runs (`queued`, `running`, `waiting_approval`) NEVER release solely because
+          their short heartbeat TTL (`expires_at`) elapsed. They are only recovered if BOTH
+          the reservation and the run have had zero heartbeats/updates past
+          `abandoned_after_seconds` (truly abandoned).
+        """
         ts = now or datetime.now(UTC)
+        abandoned_cutoff = ts - timedelta(seconds=abandoned_after_seconds)
+
+        run_exists = exists(select(1).where(GovernanceRun.id == BudgetReservation.run_id))
+        run_is_failed_or_cancelled = exists(
+            select(1).where(
+                GovernanceRun.id == BudgetReservation.run_id,
+                GovernanceRun.status.in_(RELEASABLE_TERMINAL_RUN_STATUSES),
+            )
+        )
+        run_is_abandoned = and_(
+            BudgetReservation.expires_at <= ts,
+            BudgetReservation.updated_at <= abandoned_cutoff,
+            exists(
+                select(1).where(
+                    GovernanceRun.id == BudgetReservation.run_id,
+                    GovernanceRun.status.in_(ACTIVE_RUN_STATUSES),
+                    GovernanceRun.updated_at <= abandoned_cutoff,
+                )
+            ),
+        )
+
         stmt = (
             update(BudgetReservation)
             .where(
                 BudgetReservation.status == "reserved",
-                BudgetReservation.expires_at <= ts,
+                or_(
+                    run_is_failed_or_cancelled,
+                    ~run_exists,
+                    run_is_abandoned,
+                ),
             )
             .values(status="released", actual_usd=0.0, updated_at=ts)
         )
@@ -64,6 +123,7 @@ class BudgetReservationRepository:
         estimated_usd: float,
         monthly_budget_usd: float,
         ttl_seconds: int = 900,
+        abandoned_after_seconds: int = DEFAULT_ABANDONED_RUN_TTL_SECONDS,
     ) -> BudgetReservation:
         now = datetime.now(UTC)
         period = current_billing_period(now)
@@ -86,15 +146,17 @@ class BudgetReservationRepository:
         if existing is not None:
             return existing
 
-        await self.expire_stale(now=now)
+        await self.expire_stale(now=now, abandoned_after_seconds=abandoned_after_seconds)
 
+        # Count ALL active `reserved` rows (active runs retain their reservation even past
+        # expires_at unless expire_stale explicitly released them as failed/cancelled/abandoned).
         committed_expr = case(
             (
                 BudgetReservation.status == "reconciled",
                 func.coalesce(BudgetReservation.actual_usd, 0.0),
             ),
             (
-                (BudgetReservation.status == "reserved") & (BudgetReservation.expires_at > now),
+                BudgetReservation.status == "reserved",
                 BudgetReservation.reserved_usd,
             ),
             else_=0.0,
@@ -127,6 +189,52 @@ class BudgetReservationRepository:
             expires_at=now + timedelta(seconds=ttl_seconds),
         )
         self._db.add(reservation)
+        await self._db.commit()
+        await self._db.refresh(reservation)
+        return reservation
+
+    async def renew_reservation(
+        self,
+        run_id: uuid.UUID,
+        *,
+        ttl_seconds: int = 900,
+    ) -> BudgetReservation | None:
+        reservation = await self._db.scalar(
+            select(BudgetReservation).where(BudgetReservation.run_id == run_id).with_for_update()
+        )
+        if reservation is None or reservation.status != "reserved":
+            return reservation
+        now = datetime.now(UTC)
+        reservation.expires_at = now + timedelta(seconds=ttl_seconds)
+        reservation.updated_at = now
+        await self._db.commit()
+        await self._db.refresh(reservation)
+        return reservation
+
+    async def ensure_active_reservation(
+        self,
+        run_id: uuid.UUID,
+        *,
+        require_present: bool = False,
+        ttl_seconds: int = 900,
+    ) -> BudgetReservation | None:
+        reservation = await self._db.scalar(
+            select(BudgetReservation).where(BudgetReservation.run_id == run_id).with_for_update()
+        )
+        if reservation is None:
+            if require_present:
+                raise RateLimitExceededError(
+                    f"No active budget reservation found for run '{run_id}'; cannot resume"
+                )
+            return None
+        if reservation.status != "reserved":
+            raise RateLimitExceededError(
+                f"Budget reservation for run '{run_id}' is '{reservation.status}' and no longer "
+                "active; cannot resume"
+            )
+        now = datetime.now(UTC)
+        reservation.expires_at = now + timedelta(seconds=ttl_seconds)
+        reservation.updated_at = now
         await self._db.commit()
         await self._db.refresh(reservation)
         return reservation

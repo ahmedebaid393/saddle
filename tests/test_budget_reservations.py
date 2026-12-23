@@ -13,6 +13,7 @@ from saddle.config import Settings
 from saddle.db.models import (
     BudgetReservation,
     GovernanceRun,
+    HumanDecision,
     PolicyProfile,
     ProviderConfig,
     RunEvent,
@@ -20,9 +21,15 @@ from saddle.db.models import (
 from saddle.exceptions import RateLimitExceededError
 from saddle.llm.metrics import estimate_max_run_cost_usd
 from saddle.main import create_app
-from saddle.repositories.budgets import current_billing_period
-from saddle.schemas.runs import RunCreate
+from saddle.repositories.budgets import (
+    ACTIVE_RUN_STATUSES,
+    DEFAULT_ABANDONED_RUN_TTL_SECONDS,
+    RELEASABLE_TERMINAL_RUN_STATUSES,
+    current_billing_period,
+)
+from saddle.schemas.runs import HumanDecisionCreate, RunCreate
 from saddle.services.runs import RunService
+from saddle.worker import LangGraphRunExecutor, RunEventPublisher
 
 
 class _AtomicInMemoryBudgetLedger:
@@ -33,20 +40,40 @@ class _AtomicInMemoryBudgetLedger:
         self.rows: dict[uuid.UUID, BudgetReservation] = {}
         self._runs = runs if runs is not None else {}
 
-    def expire_stale(self, now: datetime) -> None:
+    def expire_stale(
+        self,
+        now: datetime,
+        *,
+        abandoned_after_seconds: int = DEFAULT_ABANDONED_RUN_TTL_SECONDS,
+    ) -> int:
+        cutoff = now - timedelta(seconds=abandoned_after_seconds)
+        released = 0
         for r in self.rows.values():
-            if r.status == "reserved" and r.expires_at <= now:
+            if r.status != "reserved":
+                continue
+            run = self._runs.get(r.run_id)
+            is_abandoned = (
+                run is not None
+                and run.status in ACTIVE_RUN_STATUSES
+                and r.expires_at <= now
+                and r.updated_at <= cutoff
+                and run.updated_at <= cutoff
+            )
+            if run is None or run.status in RELEASABLE_TERMINAL_RUN_STATUSES or is_abandoned:
                 r.status = "released"
                 r.actual_usd = 0.0
+                r.updated_at = now
+                released += 1
+        return released
 
-    def committed_usd(self, tenant_id: str, namespace: str, period: str, now: datetime) -> float:
+    def committed_usd(self, tenant_id: str, namespace: str, period: str) -> float:
         total = 0.0
         for r in self.rows.values():
             if r.tenant_id != tenant_id or r.namespace != namespace or r.billing_period != period:
                 continue
             if r.status == "reconciled":
                 total += float(r.actual_usd or 0.0)
-            elif r.status == "reserved" and r.expires_at > now:
+            elif r.status == "reserved":
                 total += r.reserved_usd
         return total
 
@@ -59,14 +86,15 @@ class _AtomicInMemoryBudgetLedger:
         estimated_usd: float,
         monthly_budget_usd: float,
         ttl_seconds: int = 900,
+        abandoned_after_seconds: int = DEFAULT_ABANDONED_RUN_TTL_SECONDS,
     ) -> BudgetReservation:
         async with self._lock:
             now = datetime.now(UTC)
             period = current_billing_period(now)
             if run_id in self.rows:
                 return self.rows[run_id]
-            self.expire_stale(now)
-            committed = self.committed_usd(tenant_id, namespace, period, now)
+            self.expire_stale(now, abandoned_after_seconds=abandoned_after_seconds)
+            committed = self.committed_usd(tenant_id, namespace, period)
             if round(committed + estimated_usd, 6) > monthly_budget_usd + 1e-9:
                 raise RateLimitExceededError(
                     f"Monthly budget (${monthly_budget_usd:.2f}) would be exceeded "
@@ -86,6 +114,43 @@ class _AtomicInMemoryBudgetLedger:
                 updated_at=now,
             )
             self.rows[run_id] = res
+            return res
+
+    async def renew_reservation(
+        self, run_id: uuid.UUID, *, ttl_seconds: int = 900
+    ) -> BudgetReservation | None:
+        async with self._lock:
+            res = self.rows.get(run_id)
+            if res is None or res.status != "reserved":
+                return res
+            now = datetime.now(UTC)
+            res.expires_at = now + timedelta(seconds=ttl_seconds)
+            res.updated_at = now
+            return res
+
+    async def ensure_active_reservation(
+        self,
+        run_id: uuid.UUID,
+        *,
+        require_present: bool = False,
+        ttl_seconds: int = 900,
+    ) -> BudgetReservation | None:
+        async with self._lock:
+            res = self.rows.get(run_id)
+            if res is None:
+                if require_present:
+                    raise RateLimitExceededError(
+                        f"No active budget reservation found for run '{run_id}'; cannot resume"
+                    )
+                return None
+            if res.status != "reserved":
+                raise RateLimitExceededError(
+                    f"Budget reservation for run '{run_id}' is '{res.status}' and no longer "
+                    "active; cannot resume"
+                )
+            now = datetime.now(UTC)
+            res.expires_at = now + timedelta(seconds=ttl_seconds)
+            res.updated_at = now
             return res
 
     async def reconcile_run(
@@ -149,6 +214,55 @@ class _FakeRunRepo:
 
     async def delete(self, run: GovernanceRun) -> None:
         self.runs.pop(run.id, None)
+
+    async def get_by_id(
+        self, run_id: uuid.UUID, *, tenant_id: str | None = None
+    ) -> GovernanceRun | None:
+        r = self.runs.get(run_id)
+        if r is None or (tenant_id is not None and r.tenant_id != tenant_id):
+            return None
+        return r
+
+    async def get_by_id_for_update(
+        self, run_id: uuid.UUID, *, tenant_id: str | None = None
+    ) -> GovernanceRun | None:
+        return await self.get_by_id(run_id, tenant_id=tenant_id)
+
+    async def update_run(self, run_id: uuid.UUID, **kwargs: object) -> GovernanceRun:
+        run = self.runs[run_id]
+        for k, v in kwargs.items():
+            if v is not None:
+                setattr(run, k, v)
+        run.updated_at = datetime.now(UTC)
+        return run
+
+    async def append_event(
+        self,
+        run_id: uuid.UUID,
+        *,
+        event_type: str,
+        payload: dict[str, object] | None = None,
+        node_name: str | None = None,
+    ) -> RunEvent:
+        event = RunEvent(
+            id=len(self.events) + 1,
+            run_id=run_id,
+            event_type=event_type,
+            node_name=node_name,
+            payload=payload or {},
+            created_at=datetime.now(UTC),
+        )
+        self.events.append(event)
+        return event
+
+    async def create_decision_with_event(
+        self, decision: HumanDecision, *, event_payload: dict[str, object]
+    ) -> HumanDecision:
+        del event_payload
+        decision.id = uuid.uuid4()
+        decision.created_at = datetime.now(UTC)
+        self.runs[decision.run_id].status = "queued"
+        return decision
 
 
 class _ProfileRepo:
@@ -391,8 +505,8 @@ async def test_server_side_estimate_applies_to_every_provider_and_reconciles() -
 
 
 async def test_budget_concurrent_requests_cannot_overspend() -> None:
-    ledger = _AtomicInMemoryBudgetLedger()
     repo = _FakeRunRepo()
+    ledger = _AtomicInMemoryBudgetLedger(runs=repo.runs)
     service = _make_service(ledger, repo, budget_usd=100.0, default_estimated_cost_usd=40.0)
 
     # 5 concurrent $40 runs competing for $100 budget -> exactly 2 succeed, 3 rejected!
@@ -413,8 +527,8 @@ async def test_budget_concurrent_requests_cannot_overspend() -> None:
 
 
 async def test_budget_idempotency_expired_reservations_and_actual_cost_overage() -> None:
-    ledger = _AtomicInMemoryBudgetLedger()
     repo = _FakeRunRepo()
+    ledger = _AtomicInMemoryBudgetLedger(runs=repo.runs)
     service = _make_service(ledger, repo, budget_usd=50.0, default_estimated_cost_usd=20.0)
 
     # 1. Retried request with same Idempotency-Key reserves ONLY ONCE
@@ -431,11 +545,11 @@ async def test_budget_idempotency_expired_reservations_and_actual_cost_overage()
     assert first.id == second.id
     assert len(ledger.rows) == 1
 
-    # 2. Expired reservation frees budget automatically
-    ledger.rows[first.id].expires_at = datetime.now(UTC) - timedelta(seconds=1)
+    # 2. Failed run releases its reservation cleanly on next reserve sweep
+    repo.runs[first.id].status = "failed"
     service_40 = _make_service(ledger, repo, budget_usd=50.0, default_estimated_cost_usd=40.0)
     fresh = await service_40.create_run(
-        RunCreate(namespace="support", input_payload={"message": "after-expiry"}),
+        RunCreate(namespace="support", input_payload={"message": "after-failure"}),
         tenant_id="acme",
     )
     assert fresh.id in ledger.rows
@@ -449,6 +563,148 @@ async def test_budget_idempotency_expired_reservations_and_actual_cost_overage()
             RunCreate(namespace="support", input_payload={"message": "would-push-to-53"}),
             tenant_id="acme",
         )
+
+
+async def test_active_runs_retain_reservations_past_900s_until_terminal_or_abandoned() -> None:
+    """S2 regression: queued, running, and waiting_approval runs > 900s keep reservations."""
+    repo = _FakeRunRepo()
+    ledger = _AtomicInMemoryBudgetLedger(runs=repo.runs)
+    service = _make_service(ledger, repo, budget_usd=100.0, default_estimated_cost_usd=30.0)
+
+    r_queued = await service.create_run(
+        RunCreate(namespace="support", input_payload={"message": "queued"}), tenant_id="acme"
+    )
+    r_running = await service.create_run(
+        RunCreate(namespace="support", input_payload={"message": "running"}), tenant_id="acme"
+    )
+    r_hitl = await service.create_run(
+        RunCreate(namespace="support", input_payload={"message": "hitl"}), tenant_id="acme"
+    )
+    repo.runs[r_queued.id].status = "queued"
+    repo.runs[r_running.id].status = "running"
+    repo.runs[r_hitl.id].status = "waiting_approval"
+
+    # Simulate 2 hours elapsed (> 900s reservation TTL, < 24h abandonment TTL)
+    two_hours_ago = datetime.now(UTC) - timedelta(hours=2)
+    for rid in (r_queued.id, r_running.id, r_hitl.id):
+        ledger.rows[rid].expires_at = two_hours_ago
+        ledger.rows[rid].updated_at = two_hours_ago
+        repo.runs[rid].updated_at = two_hours_ago
+
+    # Concurrent requests competing for $100 budget MUST NOT reuse any of the $90 committed!
+    concurrent = await asyncio.gather(
+        *(
+            service.create_run(
+                RunCreate(namespace="support", input_payload={"message": f"challenger-{i}"}),
+                tenant_id="acme",
+            )
+            for i in range(3)
+        ),
+        return_exceptions=True,
+    )
+    assert all(isinstance(x, RateLimitExceededError) for x in concurrent)
+    assert ledger.rows[r_queued.id].status == "reserved"
+    assert ledger.rows[r_running.id].status == "reserved"
+    assert ledger.rows[r_hitl.id].status == "reserved"
+
+    # Failed and cancelled runs release reservations immediately
+    repo.runs[r_queued.id].status = "cancelled"
+    repo.runs[r_running.id].status = "failed"
+    released = ledger.expire_stale(datetime.now(UTC))
+    assert released == 2
+    assert ledger.rows[r_queued.id].status == "released"
+    assert ledger.rows[r_running.id].status == "released"
+    assert ledger.rows[r_hitl.id].status == "reserved"
+
+    # Truly abandoned run (> 24h without heartbeat/updates) CAN eventually be recovered
+    stale_25h = datetime.now(UTC) - timedelta(hours=25)
+    ledger.rows[r_hitl.id].expires_at = stale_25h
+    ledger.rows[r_hitl.id].updated_at = stale_25h
+    repo.runs[r_hitl.id].updated_at = stale_25h
+    assert ledger.expire_stale(datetime.now(UTC)) == 1
+    assert ledger.rows[r_hitl.id].status == "released"
+
+
+async def test_resumed_hitl_run_cannot_spend_without_active_reservation_and_failure_releases() -> (
+    None
+):
+    """S2 regression: submit_decision and executor.resume reject released reservations."""
+    repo = _FakeRunRepo()
+    ledger = _AtomicInMemoryBudgetLedger(runs=repo.runs)
+    service = _make_service(ledger, repo, budget_usd=100.0, default_estimated_cost_usd=20.0)
+
+    created = await service.create_run(
+        RunCreate(namespace="support", input_payload={"message": "refund $120"}),
+        tenant_id="acme",
+    )
+    repo.runs[created.id].status = "waiting_approval"
+
+    # Simulate abandonment releasing the reservation before a late HITL approval arrives
+    await ledger.release_run(created.id)
+
+    # 1. API layer (RunService.submit_decision) refuses approve/revise
+    with pytest.raises(RateLimitExceededError, match="no longer active"):
+        await service.submit_decision(
+            created.id,
+            HumanDecisionCreate(reviewer="alice", action="approve"),
+            tenant_id="acme",
+        )
+
+    # 2. Worker layer (LangGraphRunExecutor.resume) ALSO refuses to invoke models/tools
+    model_called = False
+
+    class _ExplodingProviderStore:
+        async def get_by_id(self, _pid: uuid.UUID, **_kw: object) -> None:
+            nonlocal model_called
+            model_called = True
+            return None
+
+        async def get_default(self, **_kw: object) -> None:
+            nonlocal model_called
+            model_called = True
+            return None
+
+    settings = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        encryption_key=SecretStr(Fernet.generate_key().decode()),
+        budget_reservation_ttl_seconds=900,
+    )
+    executor = LangGraphRunExecutor(
+        run_store=repo,  # type: ignore[arg-type]
+        provider_store=_ExplodingProviderStore(),  # type: ignore[arg-type]
+        publisher=RunEventPublisher(store=repo),  # type: ignore[arg-type]
+        settings=settings,
+        budget_ledger=ledger,
+    )
+    with pytest.raises(RateLimitExceededError, match="no longer active"):
+        await executor.resume(created.id, action="approve", reviewer="alice", feedback=None)
+    assert model_called is False
+    assert repo.runs[created.id].status == "failed"
+
+    # 3. Failed execute() releases active reservation cleanly
+    created2 = await service.create_run(
+        RunCreate(namespace="support", input_payload={"message": "will fail"}),
+        tenant_id="acme",
+    )
+
+    class _BoomProviderStore:
+        async def get_by_id(self, _pid: uuid.UUID, **_kw: object) -> None:
+            raise RuntimeError("provider exploded")
+
+        async def get_default(self, **_kw: object) -> None:
+            raise RuntimeError("provider exploded")
+
+    failing_exec = LangGraphRunExecutor(
+        run_store=repo,  # type: ignore[arg-type]
+        provider_store=_BoomProviderStore(),  # type: ignore[arg-type]
+        publisher=RunEventPublisher(store=repo),  # type: ignore[arg-type]
+        settings=settings,
+        budget_ledger=ledger,
+    )
+    with pytest.raises(RuntimeError, match="provider exploded"):
+        await failing_exec.execute(created2.id)
+    assert repo.runs[created2.id].status == "failed"
+    assert ledger.rows[created2.id].status == "released"
 
 
 def test_settings_unused_sanity() -> None:
