@@ -4,16 +4,16 @@ from pathlib import Path
 TERRAFORM_DIR = Path(__file__).resolve().parent.parent / "infra" / "terraform"
 
 
-def test_terraform_safe_deletion_defaults_and_production_preconditions() -> None:
+def test_terraform_safe_deletion_defaults_and_production_prevent_destroy() -> None:
     variables_hcl = (TERRAFORM_DIR / "variables.tf").read_text(encoding="utf-8")
     main_hcl = (TERRAFORM_DIR / "main.tf").read_text(encoding="utf-8")
-    local_example = (TERRAFORM_DIR / "local.tfvars.example").read_text(encoding="utf-8")
-    prod_override = (TERRAFORM_DIR / "prod_lifecycle_override.tf.example").read_text(
-        encoding="utf-8"
-    )
+    local_hcl = (TERRAFORM_DIR / "environments" / "local" / "main.tf").read_text(encoding="utf-8")
     tf_test = (TERRAFORM_DIR / "tests" / "production_safeguards.tftest.hcl").read_text(
         encoding="utf-8"
     )
+
+    # Invalid duplicate-resource overlay file must not exist
+    assert not (TERRAFORM_DIR / "prod_lifecycle_override.tf.example").exists()
 
     env_block = re.search(
         r'variable "environment"\s*\{([^}]*(?:\{[^}]*\}[^}]*)*)\}',
@@ -33,19 +33,15 @@ def test_terraform_safe_deletion_defaults_and_production_preconditions() -> None
     assert secret_block is not None
     assert re.search(r"default\s*=\s*30\b", secret_block.group(1)) is not None
 
-    # Enforced production preconditions in main.tf (not just defaults)
-    assert "force_destroy = var.s3_force_destroy" in main_hcl
+    # Canonical production root embeds literal prevent_destroy = true + preconditions directly
+    assert main_hcl.count('resource "aws_s3_bucket" "artifacts"') == 1
+    assert main_hcl.count('resource "aws_secretsmanager_secret" "master_encryption_key"') == 1
+    assert len(re.findall(r"^\s+prevent_destroy\s*=\s*true\s*$", main_hcl, re.MULTILINE)) == 2
     assert 'var.environment == "local" || !var.s3_force_destroy' in main_hcl
-    assert "recovery_window_in_days = var.secret_recovery_window_days" in main_hcl
     assert 'var.environment == "local" || var.secret_recovery_window_days >= 7' in main_hcl
 
-    # Local example explicitly opts into environment = "local"
-    assert 'environment                 = "local"' in local_example
-    assert "s3_force_destroy" in local_example
-    assert "secret_recovery_window_days" in local_example
-
-    # Production prevent_destroy override template covers both critical resources
-    assert len(re.findall(r"^\s+prevent_destroy\s*=\s*true\s*$", prod_override, re.MULTILINE)) == 2
+    # Local emulator root restricts endpoint to localhost/127.0.0.1/aws-emulator
+    assert "localhost|127\\\\.0\\\\.0\\\\.1|aws-emulator" in local_hcl
 
     # Native Terraform validation test suite covers unsafe production overrides
     assert "rejects_force_destroy_in_production" in tf_test

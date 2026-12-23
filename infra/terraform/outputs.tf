@@ -3,15 +3,15 @@ output "s3_bucket_name" {
 }
 
 output "sns_topic_arn" {
-  value = aws_sns_topic.governance_alerts.arn
+  value = module.pipeline.sns_topic_arn
 }
 
 output "sqs_queue_url" {
-  value = aws_sqs_queue.audit_alerts.url
+  value = module.pipeline.sqs_queue_url
 }
 
 output "sqs_dlq_url" {
-  value = aws_sqs_queue.audit_alerts_dlq.url
+  value = module.pipeline.sqs_dlq_url
 }
 
 output "secrets_manager_secret_name" {
@@ -19,5 +19,5 @@ output "secrets_manager_secret_name" {
 }
 
 output "lambda_function_name" {
-  value = aws_lambda_function.audit_archiver.function_name
+  value = module.pipeline.lambda_function_name
 }

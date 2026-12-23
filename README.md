@@ -189,12 +189,11 @@ curl -X POST http://127.0.0.1:8000/providers \
 ### Step 4: Optional — Local AWS (`aws/aws-emulator`) + Terraform IaC
 ```bash
 docker compose --profile aws up -d
-cd infra/terraform
-cp local.tfvars.example local.tfvars
+cd infra/terraform/environments/local
 terraform init
-terraform apply -var-file=local.tfvars -auto-approve
+terraform apply -auto-approve
 ```
-*(Terraform defaults to `environment = "production"` and rejects `s3_force_destroy = true` or `secret_recovery_window_days = 0` outside `local`.)*
+*(The production root at `infra/terraform/` enforces literal `lifecycle { prevent_destroy = true }` and preconditions rejecting `s3_force_destroy = true` or `secret_recovery_window_days = 0`; the local root under `infra/terraform/environments/local/` only targets `localhost`/`127.0.0.1`/`aws-emulator`.)*
 Set `AWS_ENABLED=true` and paste the Terraform `sns_topic_arn` output into `.env` to activate S3 policy/eval archival, Secrets Manager fallback, and `SNS -> SQS (+DLQ) -> Lambda -> S3` governance alert archiving.
 
 ### Step 5: Open the Reviewer UI, Run the Demo & Offline Evals
@@ -205,8 +204,8 @@ Set `AWS_ENABLED=true` and paste the Terraform `sns_topic_arn` output into `.env
 # Run the full interactive demo against the running API + Worker
 uv run python scripts/demo.py
 
-# Run the 56-case eval suite in deterministic $0 mock mode (CI plumbing & Layer-1 guardrails only; not real LLM quality)
-uv run python -m saddle.evals.run --mock --min-accuracy 0.95 --max-fnr 0.05
+# Run the 56-case eval suite in deterministic $0 smoke mode (gates real Layer-1 guardrails only; synthetic LLM stubs)
+uv run python -m saddle.evals.run --mock --min-l1-accuracy 1.0
 
 # Run real-model evaluations against your live Ollama or BYOK cloud provider
 uv run python -m saddle.evals.run --provider ollama --model qwen2.5-coder:14b --min-accuracy 0.85 --max-fnr 0.15
@@ -237,9 +236,9 @@ asyncio.run(main())
 - **Production Compose:** Use [compose.prod.yml](compose.prod.yml) (enforces `AUTH_ENABLED=true`, private DB/Redis network, Redis `--requirepass`, and required secrets).
 - **Security & Operations Checklist:** See [docs/operations.md](docs/operations.md) (including `MultiFernet` key rotation & `scripts/load_test.py`).
 - **Reliability & SSE Contract:** See [docs/reliability.md](docs/reliability.md) (state transitions, idempotency, ordering, deduplication, and retention).
-- **Eval Regression Gate:**
+- **Eval Regression Gate (CI deterministic L1 + Live LLM):**
   ```bash
-  uv run python -m saddle.evals.run --mock --min-accuracy 0.95 --max-fnr 0.05
+  uv run python -m saddle.evals.run --mock --min-l1-accuracy 1.0
   ```
 
 ---

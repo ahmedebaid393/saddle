@@ -1,4 +1,0 @@
-# Local aws/aws-emulator overrides (explicitly opt into ephemeral teardown locally only)
-environment                 = "local"
-s3_force_destroy            = true
-secret_recovery_window_days = 0

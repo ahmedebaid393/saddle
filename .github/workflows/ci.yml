@@ -135,8 +135,15 @@ jobs:
         with:
           terraform_version: "1.9.8"
 
-      - name: Validate Terraform configuration & production safeguard tests
+      - name: Validate production Terraform root & safeguard tests
         working-directory: infra/terraform
+        run: |
+          terraform init -backend=false
+          terraform validate
+          terraform test
+
+      - name: Validate local aws-emulator Terraform root & endpoint guard tests
+        working-directory: infra/terraform/environments/local
         run: |
           terraform init -backend=false
           terraform validate
