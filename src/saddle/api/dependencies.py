@@ -10,6 +10,7 @@ from saddle.repositories.runs import RunRepository
 from saddle.services.health import HealthService
 from saddle.services.providers import ProviderService
 from saddle.services.runs import RunService
+from saddle.services.streaming import RedisEventSubscriber, RunStreamService
 from saddle.worker.queue import ArqJobQueue, JobQueue
 
 
@@ -57,4 +58,14 @@ def get_run_service(
         provider_repo=provider_repo,
         job_queue=job_queue,
         max_revisions=settings.max_revisions,
+    )
+
+
+def get_run_stream_service(
+    run_repo: Annotated[RunRepository, Depends(get_run_repository)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> RunStreamService:
+    return RunStreamService(
+        run_reader=run_repo,
+        subscriber=RedisEventSubscriber(settings.redis_url),
     )

@@ -2,8 +2,9 @@ import uuid
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, status
+from fastapi.responses import StreamingResponse
 
-from saddle.api.dependencies import get_run_service
+from saddle.api.dependencies import get_run_service, get_run_stream_service
 from saddle.schemas.runs import (
     HumanDecisionCreate,
     HumanDecisionResponse,
@@ -12,6 +13,7 @@ from saddle.schemas.runs import (
     RunResponse,
 )
 from saddle.services.runs import RunService
+from saddle.services.streaming import RunStreamService
 
 router = APIRouter(prefix="/runs", tags=["runs"])
 
@@ -31,6 +33,25 @@ async def get_run(
     service: Annotated[RunService, Depends(get_run_service)],
 ) -> RunDetailResponse:
     return await service.get_run(run_id)
+
+
+@router.get("/{run_id}/stream")
+async def stream_run(
+    run_id: uuid.UUID,
+    stream_service: Annotated[RunStreamService, Depends(get_run_stream_service)],
+    last_event_id: Annotated[str | None, Header(alias="Last-Event-ID")] = None,
+) -> StreamingResponse:
+    await stream_service.ensure_run_exists(run_id)
+    parsed_last_id = int(last_event_id) if last_event_id and last_event_id.isdigit() else 0
+    return StreamingResponse(
+        stream_service.stream(run_id, last_event_id=parsed_last_id),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.post(
