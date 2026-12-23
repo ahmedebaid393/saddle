@@ -5,12 +5,19 @@ from saddle.exceptions import ConflictError, NotFoundError
 from saddle.repositories.providers import ProviderRepository
 from saddle.repositories.runs import RunRepository
 from saddle.schemas.runs import RunCreate, RunDetailResponse, RunEventResponse, RunResponse
+from saddle.worker.queue import JobQueue
 
 
 class RunService:
-    def __init__(self, run_repo: RunRepository, provider_repo: ProviderRepository) -> None:
+    def __init__(
+        self,
+        run_repo: RunRepository,
+        provider_repo: ProviderRepository,
+        job_queue: JobQueue | None = None,
+    ) -> None:
         self._run_repo = run_repo
         self._provider_repo = provider_repo
+        self._job_queue = job_queue
 
     async def create_run(
         self,
@@ -40,13 +47,17 @@ class RunService:
                 event_type="run.queued",
                 event_payload={"namespace": payload.namespace},
             )
-            return RunResponse.model_validate(created)
         except ConflictError:
             if idempotency_key is not None:
                 existing = await self._run_repo.get_by_idempotency_key(idempotency_key)
                 if existing is not None:
                     return RunResponse.model_validate(existing)
             raise
+
+        if self._job_queue is not None:
+            await self._job_queue.enqueue_run(created.id)
+
+        return RunResponse.model_validate(created)
 
     async def get_run(self, run_id: uuid.UUID) -> RunDetailResponse:
         run = await self._run_repo.get_by_id(run_id)

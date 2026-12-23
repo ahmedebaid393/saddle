@@ -6,7 +6,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from saddle.db.models import GovernanceRun, RunEvent
-from saddle.exceptions import ConflictError
+from saddle.exceptions import ConflictError, NotFoundError
 
 
 class RunRepository:
@@ -46,6 +46,71 @@ class RunRepository:
         await self._db.refresh(run)
         return run
 
+    async def append_event(
+        self,
+        run_id: uuid.UUID,
+        *,
+        event_type: str,
+        payload: dict[str, Any],
+        node_name: str | None = None,
+    ) -> RunEvent:
+        event = RunEvent(
+            run_id=run_id,
+            event_type=event_type,
+            node_name=node_name,
+            payload=payload,
+        )
+        self._db.add(event)
+        await self._db.commit()
+        await self._db.refresh(event)
+        return event
+
+    async def update_run(
+        self,
+        run_id: uuid.UUID,
+        *,
+        status: str | None = None,
+        verdict: str | None = None,
+        risk_score: float | None = None,
+        revision_count: int | None = None,
+        final_output: dict[str, Any] | None = None,
+        token_usage: dict[str, Any] | None = None,
+        estimated_cost_usd: float | None = None,
+        latency_ms: int | None = None,
+    ) -> GovernanceRun:
+        run = await self.get_by_id(run_id)
+        if run is None:
+            raise NotFoundError(f"Governance run {run_id} not found")
+
+        if status is not None:
+            run.status = status
+        if verdict is not None:
+            run.verdict = verdict
+        if risk_score is not None:
+            run.risk_score = risk_score
+        if revision_count is not None:
+            run.revision_count = revision_count
+        if final_output is not None:
+            run.final_output = final_output
+        if token_usage is not None:
+            run.token_usage = token_usage
+        if estimated_cost_usd is not None:
+            run.estimated_cost_usd = estimated_cost_usd
+        if latency_ms is not None:
+            run.latency_ms = latency_ms
+
+        await self._db.commit()
+        await self._db.refresh(run)
+        return run
+
     async def list_events(self, run_id: uuid.UUID) -> list[RunEvent]:
         stmt = select(RunEvent).where(RunEvent.run_id == run_id).order_by(RunEvent.id.asc())
+        return list((await self._db.scalars(stmt)).all())
+
+    async def list_events_after(self, run_id: uuid.UUID, after_id: int = 0) -> list[RunEvent]:
+        stmt = (
+            select(RunEvent)
+            .where(RunEvent.run_id == run_id, RunEvent.id > after_id)
+            .order_by(RunEvent.id.asc())
+        )
         return list((await self._db.scalars(stmt)).all())
