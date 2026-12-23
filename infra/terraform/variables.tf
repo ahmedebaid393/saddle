@@ -1,3 +1,14 @@
+variable "environment" {
+  description = "Deployment environment (production defaults enforce non-destructive safeguards)"
+  type        = string
+  default     = "production"
+
+  validation {
+    condition     = contains(["local", "development", "staging", "production"], var.environment)
+    error_message = "environment must be one of: local, development, staging, production."
+  }
+}
+
 variable "aws_region" {
   description = "AWS region for Saddle resources"
   type        = string

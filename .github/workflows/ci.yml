@@ -9,6 +9,7 @@ on:
 jobs:
   lint-and-test:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     env:
       PYDANTIC_AI_NO_BANNER: "1"
       PYDANTIC_AI_NO_VERSION_CHECK: "1"
@@ -49,6 +50,7 @@ jobs:
 
   migrations-and-db-smoke:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     services:
       postgres:
         image: pgvector/pgvector:pg17
@@ -59,7 +61,7 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --health-cmd pg_isready
+          --health-cmd "pg_isready -U saddle -d saddle"
           --health-interval 5s
           --health-timeout 3s
           --health-retries 10
@@ -120,3 +122,22 @@ jobs:
 
       - name: Run real Postgres+Redis integration tests (idempotency, checkpointer, HITL)
         run: uv run pytest -v -m integration
+
+  terraform-validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.8"
+
+      - name: Validate Terraform configuration & production safeguard tests
+        working-directory: infra/terraform
+        run: |
+          terraform init -backend=false
+          terraform validate
+          terraform test

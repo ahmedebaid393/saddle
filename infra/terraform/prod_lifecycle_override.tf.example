@@ -1,0 +1,15 @@
+# Optional Terraform override file for production state backends.
+# Copy to `prod_lifecycle_override.tf` (gitignored or kept in your prod deploy overlay)
+# to enforce literal `prevent_destroy = true` on critical stateful resources.
+
+resource "aws_s3_bucket" "artifacts" {
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+resource "aws_secretsmanager_secret" "master_encryption_key" {
+  lifecycle {
+    prevent_destroy = true
+  }
+}

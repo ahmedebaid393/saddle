@@ -5,8 +5,12 @@ resource "aws_s3_bucket" "artifacts" {
   bucket        = var.bucket_name
   force_destroy = var.s3_force_destroy
 
-  # Enable lifecycle prevent_destroy in production state backends:
-  # lifecycle { prevent_destroy = true }
+  lifecycle {
+    precondition {
+      condition     = var.environment == "local" || !var.s3_force_destroy
+      error_message = "s3_force_destroy must be false outside the local environment."
+    }
+  }
 }
 
 resource "aws_s3_bucket_versioning" "artifacts" {
@@ -24,8 +28,12 @@ resource "aws_secretsmanager_secret" "master_encryption_key" {
   name                    = "saddle/master-encryption-key"
   recovery_window_in_days = var.secret_recovery_window_days
 
-  # Enable lifecycle prevent_destroy in production state backends:
-  # lifecycle { prevent_destroy = true }
+  lifecycle {
+    precondition {
+      condition     = var.environment == "local" || var.secret_recovery_window_days >= 7
+      error_message = "secret_recovery_window_days must be between 7 and 30 outside the local environment."
+    }
+  }
 }
 
 resource "aws_secretsmanager_secret_version" "master_encryption_key" {
