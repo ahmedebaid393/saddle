@@ -9,6 +9,8 @@ from redis.asyncio import Redis
 from saddle.config import get_settings
 from saddle.db.session import async_session_factory
 from saddle.graph.checkpointer import postgres_checkpointer
+from saddle.rag import PgVectorPolicyRetriever, get_default_embedder
+from saddle.repositories.policies import PolicyRepository
 from saddle.repositories.providers import ProviderRepository
 from saddle.repositories.runs import RunRepository
 from saddle.worker.events import RedisEventBus, RunEventPublisher
@@ -54,7 +56,9 @@ async def execute_governance_run(ctx: dict[str, Any], run_id: str) -> dict[str, 
     async with session_factory() as session:
         run_repo = RunRepository(session)
         provider_repo = ProviderRepository(session)
+        policy_repo = PolicyRepository(session)
         publisher = RunEventPublisher(store=run_repo, bus=bus)
+        retriever = PgVectorPolicyRetriever(repo=policy_repo, embedder=get_default_embedder())
 
         executor_factory = ctx.get("executor_factory")
         if executor_factory is not None:
@@ -72,6 +76,7 @@ async def execute_governance_run(ctx: dict[str, Any], run_id: str) -> dict[str, 
                 publisher=publisher,
                 settings=settings,
                 checkpointer=checkpointer,
+                policy_retriever=retriever,
             )
 
         updated = await executor.execute(parsed_run_id)
@@ -94,11 +99,13 @@ async def resume_governance_run(
     async with session_factory() as session:
         run_repo = RunRepository(session)
         provider_repo = ProviderRepository(session)
+        policy_repo = PolicyRepository(session)
         decision = await run_repo.get_decision(parsed_decision_id)
         if decision is None:
             raise ValueError(f"HumanDecision {parsed_decision_id} not found")
 
         publisher = RunEventPublisher(store=run_repo, bus=bus)
+        retriever = PgVectorPolicyRetriever(repo=policy_repo, embedder=get_default_embedder())
         executor_factory = ctx.get("executor_factory")
         if executor_factory is not None:
             executor = executor_factory(
@@ -115,6 +122,7 @@ async def resume_governance_run(
                 publisher=publisher,
                 settings=settings,
                 checkpointer=checkpointer,
+                policy_retriever=retriever,
             )
 
         updated = await executor.resume(

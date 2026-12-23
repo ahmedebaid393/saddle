@@ -5,9 +5,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from saddle.config import Settings, get_settings
 from saddle.db.session import get_db
+from saddle.infra.aws import AWSClientAdapter
+from saddle.rag import EmbeddingProvider, get_default_embedder
+from saddle.repositories.policies import PolicyRepository
 from saddle.repositories.providers import ProviderRepository
 from saddle.repositories.runs import RunRepository
 from saddle.services.health import HealthService
+from saddle.services.policies import PolicyService
 from saddle.services.providers import ProviderService
 from saddle.services.runs import RunService
 from saddle.services.streaming import RedisEventSubscriber, RunStreamService
@@ -31,6 +35,14 @@ def get_provider_repository(db: Annotated[AsyncSession, Depends(get_db)]) -> Pro
 
 def get_run_repository(db: Annotated[AsyncSession, Depends(get_db)]) -> RunRepository:
     return RunRepository(db)
+
+
+def get_policy_repository(db: Annotated[AsyncSession, Depends(get_db)]) -> PolicyRepository:
+    return PolicyRepository(db)
+
+
+def get_embedder() -> EmbeddingProvider:
+    return get_default_embedder()
 
 
 def get_health_service(
@@ -68,4 +80,19 @@ def get_run_stream_service(
     return RunStreamService(
         run_reader=run_repo,
         subscriber=RedisEventSubscriber(settings.redis_url),
+    )
+
+
+def get_policy_service(
+    policy_repo: Annotated[PolicyRepository, Depends(get_policy_repository)],
+    provider_repo: Annotated[ProviderRepository, Depends(get_provider_repository)],
+    embedder: Annotated[EmbeddingProvider, Depends(get_embedder)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> PolicyService:
+    return PolicyService(
+        policy_repo=policy_repo,
+        provider_store=provider_repo,
+        embedder=embedder,
+        settings=settings,
+        aws_adapter=AWSClientAdapter(settings),
     )
