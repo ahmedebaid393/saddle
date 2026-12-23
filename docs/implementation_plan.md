@@ -1,7 +1,7 @@
 # Saddle — Production AI Governance & Evaluation Runtime
 
 ## Goal Description
-Build **Saddle** (`/Users/ahmed.ebid/Projects/saddle`), a standalone, open-source **AI Governance & Guardrails Runtime API** with an automated offline **Evaluation Suite**.
+Build **Saddle**, a standalone, open-source **AI Governance & Guardrails Runtime API** with an automated offline **Evaluation Suite**.
 
 Saddle sits in front of LLM/agent features to enforce company policies, prevent hallucinations, detect conflicting policies/facts on ingestion, gate risky actions behind **Human-in-the-Loop (HITL)** approval, persist crash-safe audit trails (including an event-driven local AWS serverless archive via `aws/aws-emulator` + Terraform), and measure quality systematically across prompt and model changes.
 
@@ -16,7 +16,7 @@ Saddle sits in front of LLM/agent features to enforce company policies, prevent 
 
 | Area | Decision |
 | :--- | :--- |
-| **Repo & Architecture** | `/Users/ahmed.ebid/Projects/saddle` (`src/saddle/` layout, `uv`, `ruff`) using a **SOLID layered architecture**: `api/routes/` (thin HTTP) → `services/` (business rules + domain exceptions) → `repositories/` (SQLAlchemy) + `schemas/` (Pydantic v2 DTOs) |
+| **Repo & Architecture** | `saddle/` (`src/saddle/` layout, `uv`, `ruff`) using a **SOLID layered architecture**: `api/routes/` (thin HTTP) → `services/` (business rules + domain exceptions) → `repositories/` (SQLAlchemy) + `schemas/` (Pydantic v2 DTOs) |
 | **Multi-Domain Design** | Generic policy-driven engine scoped by `namespace` (`PolicyProfile`), seeded with two demo packs: `support` (refund/PII policies + `lookup_order`, `issue_refund`) and `eng-ops` (release/runbook policies + real `fetch_github_issue`, `toggle_feature_flag`) |
 | **LLM Providers (BYOK + Free Local)** | Unified `PydanticAI` model factory supporting **OpenAI, Anthropic, Gemini, and Ollama**. `.env` / Ollama defaults + encrypted per-provider configs stored in Postgres (`POST /providers`, Fernet-encrypted with an app secret, masked in API responses). Optional `ollama` Docker Compose profile (`profiles: [ai]`) + `host.docker.internal` |
 | **Durability & Execution** | **FastAPI** API + **ARQ** async worker on **Redis** + **PostgreSQL** (source of truth). Crash-safe via LangGraph Postgres Checkpointer, durable `run_events` table, and race-safe `Idempotency-Key` on `POST /runs` |
@@ -68,7 +68,7 @@ flowchart TD
 
 ## Proposed Project Structure & Core Entities
 
-### Repository Layout (`/Users/ahmed.ebid/Projects/saddle`)
+### Repository Layout (`saddle/`)
 - `pyproject.toml` — `uv` dependencies, `ruff` & `pytest` configuration
 - `compose.yml` — `postgres` (`pgvector/pgvector:pg17`), `redis`, optional `ollama` (`profiles: [ai]`), optional `aws-emulator` (`profiles: [aws]`), and later `api` + `worker`
 - `.env.example` — config template (DB, Redis, app encryption secret, AWS emulator toggle/endpoint, default LLM provider/Ollama)
@@ -120,7 +120,7 @@ flowchart TD
 ## Execution Roadmap (4 Phases — Mentored Step-by-Step)
 
 ### Phase 1: Modern Python, FastAPI, Postgres & Encrypted BYOK Foundation — ✅ Completed
-1. ✅ Initialize `/Users/ahmed.ebid/Documents/projects/saddle` with `uv`, configure `ruff`, `src/saddle/` layout, `pydantic-settings` (`config.py`), and `GET /health`.
+1. ✅ Initialize `saddle/` with `uv`, configure `ruff`, `src/saddle/` layout, `pydantic-settings` (`config.py`), and `GET /health`.
 2. ✅ Set up `compose.yml` (`pgvector` Postgres + Redis + optional `ollama` profile), async `SQLAlchemy 2.0` engine/session, `Alembic`, and live DB/Redis readiness probe.
 3. ✅ Implement `security.py` (Fernet encryption + key masking) and `provider_configs` CRUD endpoints (`POST / GET / DELETE /providers`).
 4. ✅ Build `governance_runs` & `run_events` models, race-safe idempotent `POST /runs` (`Idempotency-Key`), `GET /runs/{id}`, and refactor into SOLID layered architecture (`api/routes`, `schemas`, `services`, `repositories`, `exceptions`).

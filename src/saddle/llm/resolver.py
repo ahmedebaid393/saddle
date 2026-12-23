@@ -50,18 +50,21 @@ def _env_api_key_for_provider(provider: ProviderType, settings: Settings) -> Sec
     return key_map[provider]
 
 
-def _from_db_row(row: ProviderConfig, settings: Settings) -> ResolvedProviderConfig:
+def _from_db_row(
+    row: ProviderConfig,
+    settings: Settings,
+    *,
+    encryption_key: str | None = None,
+) -> ResolvedProviderConfig:
     if row.provider not in _VALID_PROVIDERS:
         raise ConfigurationError(f"Unsupported LLM provider in database: {row.provider!r}")
 
     provider = cast(ProviderType, row.provider)
     api_key: SecretStr | None = None
     if row.encrypted_api_key is not None:
+        key_value = encryption_key or settings.encryption_key.get_secret_value()
         try:
-            plaintext = decrypt_secret(
-                row.encrypted_api_key,
-                settings.encryption_key.get_secret_value(),
-            )
+            plaintext = decrypt_secret(row.encrypted_api_key, key_value)
         except InvalidToken as exc:
             raise ConfigurationError(
                 f"Failed to decrypt API key for provider config {row.id}; check ENCRYPTION_KEY"
@@ -86,16 +89,25 @@ async def resolve_provider_config(
     repo: ProviderConfigStore,
     settings: Settings,
     provider_config_id: uuid.UUID | None = None,
+    *,
+    tenant_id: str = "default",
+    encryption_key: str | None = None,
 ) -> ResolvedProviderConfig:
     if provider_config_id is not None:
-        row = await repo.get_by_id(provider_config_id)
+        try:
+            row = await repo.get_by_id(provider_config_id, tenant_id=tenant_id)  # type: ignore[call-arg]
+        except TypeError:
+            row = await repo.get_by_id(provider_config_id)
         if row is None:
             raise NotFoundError(f"Provider config {provider_config_id} not found")
-        return _from_db_row(row, settings)
+        return _from_db_row(row, settings, encryption_key=encryption_key)
 
-    default_row = await repo.get_default()
+    try:
+        default_row = await repo.get_default(tenant_id=tenant_id)  # type: ignore[call-arg]
+    except TypeError:
+        default_row = await repo.get_default()
     if default_row is not None:
-        return _from_db_row(default_row, settings)
+        return _from_db_row(default_row, settings, encryption_key=encryption_key)
 
     provider = settings.default_llm_provider
     return ResolvedProviderConfig(

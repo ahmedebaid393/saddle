@@ -7,8 +7,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from saddle.config import Settings, get_settings
 from saddle.db.session import get_db
 from saddle.infra.aws import AWSClientAdapter
+from saddle.infra.ratelimit import RedisRateLimiter
 from saddle.rag import EmbeddingProvider, get_default_embedder
 from saddle.repositories.policies import PolicyRepository
+from saddle.repositories.profiles import PolicyProfileRepository
 from saddle.repositories.providers import ProviderRepository
 from saddle.repositories.runs import RunRepository
 from saddle.services.health import HealthService
@@ -79,12 +81,16 @@ def get_run_service(
     provider_repo: Annotated[ProviderRepository, Depends(get_provider_repository)],
     job_queue: Annotated[JobQueue, Depends(get_job_queue)],
     settings: Annotated[Settings, Depends(get_settings)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+    redis_client: Annotated[Redis | None, Depends(get_redis_client)],
 ) -> RunService:
     return RunService(
         run_repo=run_repo,
         provider_repo=provider_repo,
         job_queue=job_queue,
         max_revisions=settings.max_revisions,
+        profile_repo=PolicyProfileRepository(db),
+        rate_limiter=RedisRateLimiter(redis_client),
     )
 
 

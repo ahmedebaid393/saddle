@@ -14,11 +14,18 @@ class PolicyChunkSearcher(Protocol):
 
 
 class PgVectorPolicyRetriever:
-    """Retrieves top-k active policy chunks scoped to a namespace."""
+    """Retrieves top-k active policy chunks scoped to a tenant and namespace."""
 
-    def __init__(self, repo: PolicyChunkSearcher, embedder: EmbeddingProvider) -> None:
+    def __init__(
+        self,
+        repo: PolicyChunkSearcher,
+        embedder: EmbeddingProvider,
+        *,
+        tenant_id: str = "default",
+    ) -> None:
         self._repo = repo
         self._embedder = embedder
+        self._tenant_id = tenant_id
 
     async def retrieve(
         self,
@@ -29,4 +36,12 @@ class PgVectorPolicyRetriever:
         if not query.strip():
             return []
         query_vec = await aembed_query(self._embedder, query)
-        return await self._repo.search_active_chunks(namespace, query_vec, limit=top_k)
+        try:
+            return await self._repo.search_active_chunks(
+                namespace,
+                query_vec,
+                limit=top_k,
+                tenant_id=self._tenant_id,  # type: ignore[call-arg]
+            )
+        except TypeError:
+            return await self._repo.search_active_chunks(namespace, query_vec, limit=top_k)

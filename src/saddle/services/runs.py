@@ -2,6 +2,8 @@ import uuid
 
 from saddle.db.models import GovernanceRun, HumanDecision
 from saddle.exceptions import ConflictError, NotFoundError
+from saddle.infra.ratelimit import RateLimiter
+from saddle.repositories.profiles import PolicyProfileRepository
 from saddle.repositories.providers import ProviderRepository
 from saddle.repositories.runs import RunRepository
 from saddle.schemas.runs import (
@@ -23,11 +25,15 @@ class RunService:
         provider_repo: ProviderRepository,
         job_queue: JobQueue | None = None,
         max_revisions: int = 3,
+        profile_repo: PolicyProfileRepository | None = None,
+        rate_limiter: RateLimiter | None = None,
     ) -> None:
         self._run_repo = run_repo
         self._provider_repo = provider_repo
         self._job_queue = job_queue
         self._max_revisions = max_revisions
+        self._profile_repo = profile_repo
+        self._rate_limiter = rate_limiter
 
     async def _get_by_idempotency(self, key: str, tenant_id: str) -> GovernanceRun | None:
         try:
@@ -59,6 +65,20 @@ class RunService:
             existing = await self._get_by_idempotency(idempotency_key, tenant_id)
             if existing is not None:
                 return RunResponse.model_validate(existing)
+
+        if self._rate_limiter is not None:
+            rpm_limit = 60
+            if self._profile_repo is not None:
+                profile = await self._profile_repo.get_by_namespace(
+                    payload.namespace, tenant_id=tenant_id
+                )
+                if profile is not None:
+                    rpm_limit = profile.rate_limit_rpm
+            await self._rate_limiter.check_rate_limit(
+                tenant_id=tenant_id,
+                namespace=payload.namespace,
+                limit_rpm=rpm_limit,
+            )
 
         if payload.provider_config_id is not None:
             try:

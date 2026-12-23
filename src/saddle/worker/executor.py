@@ -92,11 +92,17 @@ class LangGraphRunExecutor:
         output_guardrail: OutputGuardrailHook | None = None,
         tool_executor: ToolExecutorHook | None = None,
         alert_notifier: AlertNotifierHook | None = None,
+        encryption_key: str | None = None,
+        max_revisions_override: int | None = None,
     ) -> None:
         self._run_store = run_store
         self._provider_store = provider_store
         self._publisher = publisher
         self._settings = settings
+        self._encryption_key = encryption_key
+        self._max_revisions = (
+            max_revisions_override if max_revisions_override is not None else settings.max_revisions
+        )
         self._checkpointer = checkpointer
         self._draft_model_override = draft_model_override
         self._judge_model_override = judge_model_override
@@ -123,6 +129,8 @@ class LangGraphRunExecutor:
             self._provider_store,
             self._settings,
             provider_config_id=run.provider_config_id,
+            tenant_id=getattr(run, "tenant_id", "default"),
+            encryption_key=self._encryption_key,
         )
         model = build_model(resolved)
         return model, model, resolved.provider, resolved.model
@@ -141,7 +149,7 @@ class LangGraphRunExecutor:
             provider_label=provider_label,
             model_name=model_name,
             publisher=self._publisher,
-            max_revisions=self._settings.max_revisions,
+            max_revisions=self._max_revisions,
             policy_retriever=self._policy_retriever,
             input_guardrail=self._input_guardrail,
             output_guardrail=self._output_guardrail,

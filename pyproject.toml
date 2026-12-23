@@ -1,8 +1,9 @@
 [project]
 name = "saddle"
 version = "0.1.0"
-description = "Add your description here"
+description = "Production-grade open-source AI Governance, Guardrails & Evaluation Runtime API"
 readme = "README.md"
+license = { text = "MIT" }
 authors = [
     { name = "Ahmed Ebid", email = "ahmed.ebaid.393@gmail.com" }
 ]
@@ -37,7 +38,6 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
-    "httpx>=0.29.0",
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
     "ruff>=0.17.8",
