@@ -1,0 +1,106 @@
+name: Live Model Evals
+
+on:
+  workflow_dispatch:
+    inputs:
+      provider:
+        description: "LLM provider to evaluate (openai, anthropic, gemini)"
+        required: false
+        default: "openai"
+        type: choice
+        options:
+          - openai
+          - anthropic
+          - gemini
+      model:
+        description: "Model ID to evaluate"
+        required: false
+        default: "gpt-4o-mini"
+        type: string
+      min_accuracy:
+        description: "Minimum decision accuracy threshold (0.0-1.0)"
+        required: false
+        default: "0.85"
+        type: string
+      max_fnr:
+        description: "Maximum false-negative rate threshold (0.0-1.0)"
+        required: false
+        default: "0.15"
+        type: string
+  schedule:
+    # Weekly Monday 06:00 UTC (skipped automatically if provider secret is unset)
+    - cron: "0 6 * * 1"
+
+jobs:
+  live-evals:
+    runs-on: ubuntu-latest
+    env:
+      PYDANTIC_AI_NO_BANNER: "1"
+      PYDANTIC_AI_NO_VERSION_CHECK: "1"
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+
+    steps:
+      - name: Check provider API key availability
+        id: check-key
+        env:
+          REQ_PROVIDER: ${{ inputs.provider || 'openai' }}
+        run: |
+          KEY_VAR=""
+          case "$REQ_PROVIDER" in
+            openai) KEY_VAR="$OPENAI_API_KEY" ;;
+            anthropic) KEY_VAR="$ANTHROPIC_API_KEY" ;;
+            gemini) KEY_VAR="$GEMINI_API_KEY" ;;
+          esac
+          if [ -z "$KEY_VAR" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping live evals: secret for provider '$REQ_PROVIDER' is not configured."
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository
+        if: steps.check-key.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        if: steps.check-key.outputs.enabled == 'true'
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        if: steps.check-key.outputs.enabled == 'true'
+        run: uv python install 3.12
+
+      - name: Sync dependencies
+        if: steps.check-key.outputs.enabled == 'true'
+        run: uv sync --frozen
+
+      - name: Generate ephemeral encryption key
+        if: steps.check-key.outputs.enabled == 'true'
+        run: |
+          KEY=$(uv run python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())")
+          echo "::add-mask::$KEY"
+          echo "ENCRYPTION_KEY=$KEY" >> "$GITHUB_ENV"
+
+      - name: Run live-model evaluation suite (42 golden cases)
+        if: steps.check-key.outputs.enabled == 'true'
+        env:
+          DEFAULT_LLM_PROVIDER: ${{ inputs.provider || 'openai' }}
+          DEFAULT_LLM_MODEL: ${{ inputs.model || 'gpt-4o-mini' }}
+          MIN_ACCURACY: ${{ inputs.min_accuracy || '0.85' }}
+          MAX_FNR: ${{ inputs.max_fnr || '0.15' }}
+        run: |
+          uv run python -m saddle.evals.run \
+            --min-accuracy "$MIN_ACCURACY" \
+            --max-fnr "$MAX_FNR"
+
+      - name: Upload eval scorecards
+        if: always() && steps.check-key.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-eval-reports-${{ github.run_id }}
+          path: eval_reports/
+          if-no-files-found: warn
