@@ -105,6 +105,8 @@
       overflow-x: auto;
       font-size: 12px;
       color: #c9d6f0;
+      white-space: pre-wrap;
+      word-break: break-word;
     }
     .actions { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
     .empty { text-align: center; color: var(--muted); padding: 40px 16px; }
@@ -128,16 +130,16 @@
     </div>
     <div class="controls">
       <input id="tenant-input" placeholder="Tenant ID (default)" value="default" style="width:140px" />
-      <input id="apikey-input" type="password" placeholder="X-API-Key (optional)" style="width:190px" />
+      <input id="apikey-input" type="password" placeholder="X-API-Key" autocomplete="off" style="width:190px" />
       <input id="reviewer-input" placeholder="Reviewer email" value="reviewer@saddle.dev" style="width:170px" />
-      <button class="primary" onclick="refreshAll()">Refresh</button>
+      <button id="refresh-btn" class="primary">Refresh</button>
     </div>
   </header>
 
   <nav>
-    <button id="tab-hitl" class="active" onclick="switchTab('hitl')">HITL Approval Inbox</button>
-    <button id="tab-conflicts" onclick="switchTab('conflicts')">Policy Conflicts</button>
-    <button id="tab-runs" onclick="switchTab('runs')">Recent Runs &amp; SSE</button>
+    <button id="tab-hitl" class="active">HITL Approval Inbox</button>
+    <button id="tab-conflicts">Policy Conflicts</button>
+    <button id="tab-runs">Recent Runs</button>
   </nav>
 
   <main>
@@ -149,7 +151,26 @@
   <div id="toast" class="toast"></div>
 
   <script>
+    "use strict";
     let activeTab = "hitl";
+
+    function el(tag, attrs = {}, children = []) {
+      const node = document.createElement(tag);
+      for (const [k, v] of Object.entries(attrs)) {
+        if (k === "className") node.className = v;
+        else if (k === "textContent") node.textContent = v;
+        else if (k.startsWith("on") && typeof v === "function") {
+          node.addEventListener(k.slice(2).toLowerCase(), v);
+        } else {
+          node.setAttribute(k, String(v));
+        }
+      }
+      for (const child of children) {
+        if (typeof child === "string") node.appendChild(document.createTextNode(child));
+        else if (child) node.appendChild(child);
+      }
+      return node;
+    }
 
     function apiHeaders() {
       const headers = { "Content-Type": "application/json" };
@@ -161,10 +182,10 @@
     }
 
     function showToast(msg) {
-      const el = document.getElementById("toast");
-      el.textContent = msg;
-      el.style.display = "block";
-      setTimeout(() => { el.style.display = "none"; }, 3200);
+      const node = document.getElementById("toast");
+      node.textContent = msg;
+      node.style.display = "block";
+      setTimeout(() => { node.style.display = "none"; }, 3200);
     }
 
     function switchTab(tab) {
@@ -174,6 +195,10 @@
         document.getElementById(`tab-${t}`).classList.toggle("active", t === tab);
       });
       refreshAll();
+    }
+
+    function renderMessage(container, text, isCard = false) {
+      container.replaceChildren(el("div", { className: isCard ? "card" : "empty", textContent: text }));
     }
 
     async function loadHealth() {
@@ -193,41 +218,45 @@
       const container = document.getElementById("panel-hitl");
       const res = await fetch("/runs?status=waiting_approval&limit=50", { headers: apiHeaders() });
       if (!res.ok) {
-        container.innerHTML = `<div class="card">Error loading HITL queue: HTTP ${res.status}</div>`;
+        renderMessage(container, `Error loading HITL queue: HTTP ${res.status}`, true);
         return;
       }
       const runs = await res.json();
       if (!runs.length) {
-        container.innerHTML = `<div class="empty">No runs waiting for human approval.</div>`;
+        renderMessage(container, "No runs waiting for human approval.");
         return;
       }
-      container.innerHTML = runs.map((r) => `
-        <div class="card">
-          <div class="row">
-            <div>
-              <strong>${r.namespace}</strong> &middot; <code>${r.id}</code>
-            </div>
-            <div>
-              <span class="pill warn">waiting_approval</span>
-              <span class="pill">risk: ${r.risk_score ?? "n/a"}</span>
-              <span class="pill">rev: ${r.revision_count}</span>
-            </div>
-          </div>
-          <pre>${JSON.stringify(r.final_output || r.input_payload, null, 2)}</pre>
-          <textarea id="fb-${r.id}" rows="2" style="width:100%" placeholder="Reviewer feedback (required for Revise)..."></textarea>
-          <div class="actions">
-            <button class="ok" onclick="submitDecision('${r.id}', 'approve')">Approve</button>
-            <button class="warn" onclick="submitDecision('${r.id}', 'revise')">Revise</button>
-            <button class="danger" onclick="submitDecision('${r.id}', 'reject')">Reject</button>
-          </div>
-        </div>
-      `).join("");
+      const cards = runs.map((r) => {
+        const fb = el("textarea", {
+          rows: "2",
+          style: "width:100%",
+          placeholder: "Reviewer feedback (required for Revise)...",
+        });
+        return el("div", { className: "card" }, [
+          el("div", { className: "row" }, [
+            el("div", {}, [el("strong", { textContent: r.namespace }), " · ", el("code", { textContent: r.id })]),
+            el("div", {}, [
+              el("span", { className: "pill warn", textContent: "waiting_approval" }), " ",
+              el("span", { className: "pill", textContent: `risk: ${r.risk_score ?? "n/a"}` }), " ",
+              el("span", { className: "pill", textContent: `rev: ${r.revision_count}` }),
+            ]),
+          ]),
+          el("pre", { textContent: JSON.stringify(r.final_output || r.input_payload, null, 2) }),
+          fb,
+          el("div", { className: "actions" }, [
+            el("button", { className: "ok", textContent: "Approve", onClick: () => submitDecision(r.id, "approve", fb.value) }),
+            el("button", { className: "warn", textContent: "Revise", onClick: () => submitDecision(r.id, "revise", fb.value) }),
+            el("button", { className: "danger", textContent: "Reject", onClick: () => submitDecision(r.id, "reject", fb.value) }),
+          ]),
+        ]);
+      });
+      container.replaceChildren(...cards);
     }
 
-    async function submitDecision(runId, action) {
-      const feedback = document.getElementById(`fb-${runId}`).value.trim() || null;
+    async function submitDecision(runId, action, rawFeedback) {
+      const feedback = (rawFeedback || "").trim() || null;
       const reviewer = document.getElementById("reviewer-input").value.trim() || "reviewer";
-      const res = await fetch(`/runs/${runId}/decision`, {
+      const res = await fetch(`/runs/${encodeURIComponent(runId)}/decision`, {
         method: "POST",
         headers: apiHeaders(),
         body: JSON.stringify({ reviewer, action, feedback }),
@@ -237,7 +266,7 @@
         showToast(`Decision failed (${res.status}): ${err.detail || "error"}`);
         return;
       }
-      showToast(`Submitted '${action}' for run ${runId.slice(0, 8)}`);
+      showToast(`Submitted '${action}' for run ${String(runId).slice(0, 8)}`);
       refreshAll();
     }
 
@@ -245,33 +274,38 @@
       const container = document.getElementById("panel-conflicts");
       const res = await fetch("/policies?status=conflict_pending", { headers: apiHeaders() });
       if (!res.ok) {
-        container.innerHTML = `<div class="card">Error loading conflicts: HTTP ${res.status}</div>`;
+        renderMessage(container, `Error loading conflicts: HTTP ${res.status}`, true);
         return;
       }
       const policies = await res.json();
       if (!policies.length) {
-        container.innerHTML = `<div class="empty">No pending policy conflicts.</div>`;
+        renderMessage(container, "No pending policy conflicts.");
         return;
       }
-      container.innerHTML = policies.map((p) => `
-        <div class="card">
-          <div class="row">
-            <div><strong>${p.title}</strong> (${p.namespace}) &middot; <code>${p.id}</code></div>
-            <span class="pill danger">${p.conflict_report?.classification || "conflict"}</span>
-          </div>
-          <p style="color:var(--muted);margin:8px 0">${p.conflict_report?.summary || ""}</p>
-          <pre>${p.content}</pre>
-          <div class="actions">
-            <button class="primary" onclick="resolveConflict('${p.id}', 'replace')">Replace Existing</button>
-            <button class="ok" onclick="resolveConflict('${p.id}', 'keep_both')">Keep Both</button>
-            <button class="danger" onclick="resolveConflict('${p.id}', 'ignore')">Ignore</button>
-          </div>
-        </div>
-      `).join("");
+      const cards = policies.map((p) =>
+        el("div", { className: "card" }, [
+          el("div", { className: "row" }, [
+            el("div", {}, [
+              el("strong", { textContent: p.title }),
+              ` (${p.namespace}) · `,
+              el("code", { textContent: p.id }),
+            ]),
+            el("span", { className: "pill danger", textContent: p.conflict_report?.classification || "conflict" }),
+          ]),
+          el("p", { style: "color:var(--muted);margin:8px 0", textContent: p.conflict_report?.summary || "" }),
+          el("pre", { textContent: p.content }),
+          el("div", { className: "actions" }, [
+            el("button", { className: "primary", textContent: "Replace Existing", onClick: () => resolveConflict(p.id, "replace") }),
+            el("button", { className: "ok", textContent: "Keep Both", onClick: () => resolveConflict(p.id, "keep_both") }),
+            el("button", { className: "danger", textContent: "Ignore", onClick: () => resolveConflict(p.id, "ignore") }),
+          ]),
+        ])
+      );
+      container.replaceChildren(...cards);
     }
 
     async function resolveConflict(policyId, action) {
-      const res = await fetch(`/policies/${policyId}/resolve`, {
+      const res = await fetch(`/policies/${encodeURIComponent(policyId)}/resolve`, {
         method: "POST",
         headers: apiHeaders(),
         body: JSON.stringify({ action }),
@@ -280,7 +314,7 @@
         showToast(`Resolve failed: HTTP ${res.status}`);
         return;
       }
-      showToast(`Resolved policy ${policyId.slice(0, 8)} via '${action}'`);
+      showToast(`Resolved policy ${String(policyId).slice(0, 8)} via '${action}'`);
       refreshAll();
     }
 
@@ -288,31 +322,30 @@
       const container = document.getElementById("panel-runs");
       const res = await fetch("/runs?limit=25", { headers: apiHeaders() });
       if (!res.ok) {
-        container.innerHTML = `<div class="card">Error loading runs: HTTP ${res.status}</div>`;
+        renderMessage(container, `Error loading runs: HTTP ${res.status}`, true);
         return;
       }
       const runs = await res.json();
       if (!runs.length) {
-        container.innerHTML = `<div class="empty">No governance runs recorded yet.</div>`;
+        renderMessage(container, "No governance runs recorded yet.");
         return;
       }
-      container.innerHTML = runs.map((r) => {
+      const cards = runs.map((r) => {
         const cls = r.status === "completed" ? "ok" : r.status === "blocked" ? "danger" : "warn";
-        return `
-          <div class="card">
-            <div class="row">
-              <div><strong>${r.namespace}</strong> &middot; <code>${r.id}</code></div>
-              <div>
-                <span class="pill ${cls}">${r.status}</span>
-                <span class="pill">verdict: ${r.verdict ?? "pending"}</span>
-                <span class="pill">${r.latency_ms ?? "-"} ms</span>
-                <span class="pill">$${(r.estimated_cost_usd ?? 0).toFixed(4)}</span>
-              </div>
-            </div>
-            <pre>${JSON.stringify(r.final_output || r.input_payload, null, 2)}</pre>
-          </div>
-        `;
-      }).join("");
+        return el("div", { className: "card" }, [
+          el("div", { className: "row" }, [
+            el("div", {}, [el("strong", { textContent: r.namespace }), " · ", el("code", { textContent: r.id })]),
+            el("div", {}, [
+              el("span", { className: `pill ${cls}`, textContent: r.status }), " ",
+              el("span", { className: "pill", textContent: `verdict: ${r.verdict ?? "pending"}` }), " ",
+              el("span", { className: "pill", textContent: `${r.latency_ms ?? "-"} ms` }), " ",
+              el("span", { className: "pill", textContent: `$${(r.estimated_cost_usd ?? 0).toFixed(4)}` }),
+            ]),
+          ]),
+          el("pre", { textContent: JSON.stringify(r.final_output || r.input_payload, null, 2) }),
+        ]);
+      });
+      container.replaceChildren(...cards);
     }
 
     async function refreshAll() {
@@ -322,6 +355,10 @@
       if (activeTab === "runs") await loadRuns();
     }
 
+    document.getElementById("refresh-btn").addEventListener("click", refreshAll);
+    document.getElementById("tab-hitl").addEventListener("click", () => switchTab("hitl"));
+    document.getElementById("tab-conflicts").addEventListener("click", () => switchTab("conflicts"));
+    document.getElementById("tab-runs").addEventListener("click", () => switchTab("runs"));
     refreshAll();
   </script>
 </body>

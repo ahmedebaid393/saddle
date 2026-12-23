@@ -150,6 +150,7 @@ async def test_connectors_api_masks_signing_secret() -> None:
         _env_file=None,  # type: ignore[call-arg]
         encryption_key=SecretStr(Fernet.generate_key().decode()),
         environment="production",
+        database_url="postgresql+asyncpg://prod_user:str0ng-p4ss@db.internal:5432/saddle",
     )
     repo = _InMemoryConnectorRepo()
     app = create_app()

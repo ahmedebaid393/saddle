@@ -15,3 +15,6 @@ async def test_reviewer_inbox_ui_serves_html() -> None:
     assert "Saddle Governance Console" in resp.text
     assert "HITL Approval Inbox" in resp.text
     assert "Policy Conflicts" in resp.text
+    # Ensure Reviewer Inbox UI uses DOM textContent builders, never raw innerHTML interpolation
+    assert "innerHTML" not in resp.text
+    assert "textContent" in resp.text

@@ -1,7 +1,7 @@
 from functools import lru_cache
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import SecretStr
+from pydantic import SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from saddle.schemas.providers import ProviderType
@@ -19,7 +19,8 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379/0"
 
     encryption_key: SecretStr
-    auth_enabled: bool = False
+    # Fail closed by default; set AUTH_ENABLED=false explicitly only for local/development.
+    auth_enabled: bool = True
     admin_bootstrap_key: SecretStr | None = None
 
     default_llm_provider: ProviderType = "ollama"
@@ -41,6 +42,32 @@ class Settings(BaseSettings):
     aws_sns_topic_arn: str | None = None
     aws_encryption_secret_name: str | None = None
     otel_exporter_otlp_endpoint: str | None = None
+
+    @model_validator(mode="after")
+    def validate_security_posture(self) -> Self:
+        if self.environment in ("staging", "production"):
+            if not self.auth_enabled:
+                raise ValueError(f"AUTH_ENABLED must be true when ENVIRONMENT='{self.environment}'")
+            if self.debug:
+                raise ValueError(f"DEBUG must be false when ENVIRONMENT='{self.environment}'")
+            if "saddle:saddle@" in self.database_url:
+                raise ValueError(
+                    "Default database credentials ('saddle:saddle') are forbidden in "
+                    f"ENVIRONMENT='{self.environment}'"
+                )
+            if self.aws_enabled and self.aws_secret_access_key.get_secret_value() == "test":
+                raise ValueError(
+                    "Default AWS credentials ('test') are forbidden when AWS_ENABLED=true in "
+                    f"ENVIRONMENT='{self.environment}'"
+                )
+            if self.admin_bootstrap_key is not None and (
+                len(self.admin_bootstrap_key.get_secret_value().strip()) < 24
+            ):
+                raise ValueError(
+                    "ADMIN_BOOTSTRAP_KEY must be at least 24 characters in "
+                    f"ENVIRONMENT='{self.environment}'"
+                )
+        return self
 
 
 @lru_cache

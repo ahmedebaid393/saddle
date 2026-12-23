@@ -1,10 +1,13 @@
 import logging
 import time
 from collections.abc import Awaitable, Callable
+from typing import Annotated
 
-from fastapi import FastAPI, Request, Response
+from fastapi import Depends, FastAPI, Request, Response
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
 from starlette.middleware.base import BaseHTTPMiddleware
+
+from saddle.api.auth import AuthContext, require_roles
 
 logger = logging.getLogger(__name__)
 
@@ -87,7 +90,9 @@ def register_observability(app: FastAPI, *, otlp_endpoint: str | None = None) ->
     app.add_middleware(PrometheusMetricsMiddleware)
 
     @app.get("/metrics", include_in_schema=False)
-    async def metrics_endpoint() -> Response:
+    async def metrics_endpoint(
+        _auth: Annotated[AuthContext, Depends(require_roles("admin"))],
+    ) -> Response:
         return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
     if otlp_endpoint:

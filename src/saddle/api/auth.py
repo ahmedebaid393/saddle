@@ -40,6 +40,10 @@ async def get_auth_context(
     x_tenant_id: Annotated[str | None, Header(alias="X-Tenant-ID", max_length=64)] = None,
 ) -> AuthContext:
     if not settings.auth_enabled:
+        if settings.environment not in ("local", "development"):
+            raise UnauthorizedError(
+                f"Unauthenticated access is forbidden when ENVIRONMENT='{settings.environment}'"
+            )
         tenant = x_tenant_id.strip() if x_tenant_id and x_tenant_id.strip() else "default"
         return AuthContext(
             tenant_id=tenant,

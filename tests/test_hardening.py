@@ -157,6 +157,7 @@ async def test_configuration_error_returns_http_400_on_ssrf_base_url() -> None:
     prod_settings = Settings(
         _env_file=None,  # type: ignore[call-arg]
         environment="production",
+        database_url="postgresql+asyncpg://prod_user:str0ng-p4ss@db.internal:5432/saddle",
         encryption_key=SecretStr(Fernet.generate_key().decode()),
     )
 

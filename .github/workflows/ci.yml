@@ -10,7 +10,6 @@ jobs:
   lint-and-test:
     runs-on: ubuntu-latest
     env:
-      ENCRYPTION_KEY: "ZYYtt7nbn1vqJ7eK8teSplsuTAIc1_y_YFTznqB8GvM="
       PYDANTIC_AI_NO_BANNER: "1"
       PYDANTIC_AI_NO_VERSION_CHECK: "1"
 
@@ -28,6 +27,13 @@ jobs:
 
       - name: Sync dependencies
         run: uv sync --frozen
+
+      - name: Generate ephemeral CI encryption key
+        run: |
+          KEY=$(uv run python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())")
+          echo "::add-mask::$KEY"
+          echo "ENCRYPTION_KEY=$KEY" >> "$GITHUB_ENV"
+          echo "AUTH_ENABLED=false" >> "$GITHUB_ENV"
 
       - name: Lint with Ruff
         run: uv run ruff check .
@@ -70,7 +76,7 @@ jobs:
     env:
       DATABASE_URL: "postgresql+asyncpg://saddle:saddle@localhost:5432/saddle"
       REDIS_URL: "redis://localhost:6379/0"
-      ENCRYPTION_KEY: "ZYYtt7nbn1vqJ7eK8teSplsuTAIc1_y_YFTznqB8GvM="
+      AUTH_ENABLED: "false"
 
     steps:
       - name: Checkout repository
@@ -86,6 +92,12 @@ jobs:
 
       - name: Sync dependencies
         run: uv sync --frozen
+
+      - name: Generate ephemeral CI encryption key
+        run: |
+          KEY=$(uv run python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())")
+          echo "::add-mask::$KEY"
+          echo "ENCRYPTION_KEY=$KEY" >> "$GITHUB_ENV"
 
       - name: Apply Alembic migrations against real pgvector Postgres 17
         run: uv run alembic upgrade head
