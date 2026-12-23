@@ -57,6 +57,9 @@ flowchart TD
 - **Stateful 2-Step Policy Conflict Resolution (`POST /policies/ingest` & `/resolve`):** Uses `pgvector` HNSW cosine search + `PydanticAI` conflict detection (`contradiction | duplicate | overlap | no_conflict`). Conflicts return `409 Conflict` (`status="conflict_pending"`, excluded from active RAG) until resolved via `replace` (soft-archives old policy as `superseded`), `ignore` (`rejected`), or `keep_both` (`active`).
 - **Hybrid Guardrails (`src/saddle/guardrails/`):** Layer 1 blocks SSNs, Luhn-validated credit cards, secret tokens, and prompt injections in milliseconds at \$0 LLM cost and enforces hard namespace thresholds (`support` > \$50 HITL / > \$500 block; `eng-ops` production flag toggle HITL) that Layer 2 cannot downgrade.
 - **Local AWS Serverless Pipeline (`infra/terraform/` + `lambdas/audit_archiver/`):** Optional `aws/aws-emulator` Docker Compose profile provisioned declaratively via Terraform (`S3`, `Secrets Manager`, `SNS -> SQS (+DLQ) -> Python 3.12 Lambda`, `IAM`, `CloudWatch Logs`), isolated in `src/saddle/infra/aws.py` using `asyncio.to_thread`.
+- **Multi-Tenant Security & RBAC (`src/saddle/api/auth.py`):** Optional `AUTH_ENABLED=true` enforces SHA-256 hashed API keys (`X-API-Key` / `Authorization: Bearer`) with `admin`, `reviewer`, and `runner` roles, full `tenant_id` isolation across Postgres/S3/Redis, ingress PII redaction before persistence, SSRF URL validation, `MultiFernet` key rotation, and Redis rate limiting.
+- **Declarative Policy Profiles & Signed Webhook Connectors:** Define custom per-namespace rules via `POST /profiles`, register HMAC-SHA256 signed customer tool webhooks via `POST /tools/connectors`, or run Saddle in `execution_mode="advisory"` as a pure governance proxy.
+- **Built-in Reviewer Inbox Web UI (`GET /ui`), Python SDK (`saddle.sdk`), & Observability (`/metrics`):** Zero-build dark-mode governance console for approving HITL runs and resolving `409` policy conflicts, typed `AsyncSaddleClient` / `SaddleClient`, Prometheus `/metrics`, and optional OpenTelemetry OTLP tracing.
 - **Offline Evaluation Suite (`src/saddle/evals/`):** 26-case golden dataset across `support` and `eng-ops` measuring deterministic decision accuracy, `LLM-as-a-Judge` faithfulness & policy compliance, latency, and USD cost—exporting JSON & Markdown scorecards (archived to S3 when enabled).
 
 ---
@@ -66,13 +69,17 @@ flowchart TD
 | Method & Path | Description |
 | :--- | :--- |
 | `GET /health` | Liveness + live PostgreSQL and Redis readiness probe |
-| `POST /providers` | Register encrypted BYOK (`openai`, `anthropic`, `gemini`) or `ollama` model config |
-| `GET /providers` | List configured providers (API keys always masked) |
-| `DELETE /providers/{id}` | Remove a provider config |
+| `GET /ui` | Built-in **Reviewer Inbox Web UI** (HITL Approval Queue, Policy Conflict Resolver, Recent Runs) |
+| `GET /metrics` | Prometheus exposition metrics (`saddle_http_*`, `saddle_governance_runs_total`, `saddle_llm_tokens_total`) |
+| `POST / GET / DELETE /auth/keys` | Manage SHA-256 hashed multi-tenant API keys (`admin`, `reviewer`, `runner`) |
+| `POST / GET / DELETE /providers` | Manage Fernet-encrypted BYOK (`openai`, `anthropic`, `gemini`) or `ollama` configs (SSRF-validated) |
+| `POST / GET / DELETE /profiles` | Upsert declarative per-namespace Layer-1 rules, risk thresholds, and RPM/budget limits |
+| `POST / GET / DELETE /tools/connectors` | Register HMAC-SHA256 signed external HTTP webhook tools |
 | `POST /policies/ingest` | Chunk, embed (`pgvector`), archive raw doc to S3 (optional), and run conflict check (`201` or `409 Conflict`) |
 | `GET /policies` | List policies filtered by `namespace` and/or `status` |
 | `POST /policies/{id}/resolve` | Resolve `conflict_pending` policy via `replace`, `ignore`, or `keep_both` |
-| `POST /runs` | Idempotent (`Idempotency-Key`) governance run submission (`202 Accepted`) |
+| `POST /runs` | Idempotent (`Idempotency-Key`) governance run submission (`execute` or `advisory` mode, `202 Accepted`) |
+| `GET /runs` | List governance runs filtered by `namespace` and/or `status` |
 | `GET /runs/{id}` | Fetch full run state, metrics, audit events, and human decisions |
 | `GET /runs/{id}/stream` | Server-Sent Events stream with `Last-Event-ID` Postgres replay + live Redis Pub/Sub |
 | `POST /runs/{id}/decision` | Submit HITL `approve`, `reject`, or `revise` (with feedback + `max_revisions` guard) |
@@ -188,8 +195,11 @@ terraform apply -auto-approve
 ```
 Set `AWS_ENABLED=true` and paste the Terraform `sns_topic_arn` output into `.env` to activate S3 policy/eval archival, Secrets Manager fallback, and `SNS -> SQS (+DLQ) -> Lambda -> S3` governance alert archiving.
 
-### Step 5: Run the End-to-End Demo & Offline Evals
+### Step 5: Open the Reviewer UI, Run the Demo & Offline Evals
 ```bash
+# Open the built-in Reviewer Inbox UI in your browser:
+#   http://127.0.0.1:8000/ui
+
 # Run the full interactive demo against the running API + Worker
 uv run python scripts/demo.py
 
@@ -198,6 +208,27 @@ uv run python -m saddle.evals.run --mock
 
 # Run the offline eval suite against your live Ollama / BYOK provider
 uv run python -m saddle.evals.run
+```
+
+### Python Client SDK Quickstart
+```python
+import asyncio
+from saddle.sdk import AsyncSaddleClient
+
+
+async def main():
+    async with AsyncSaddleClient("http://127.0.0.1:8000", api_key="sdl_...") as client:
+        run = await client.create_run(
+            "support",
+            {"message": "Refund $120 for ORD-1002"},
+            idempotency_key="order-1002-refund",
+            execution_mode="advisory",
+        )
+        async for event in client.stream_run(run["id"]):
+            print(event["event"], event["data"])
+
+
+asyncio.run(main())
 ```
 
 ---

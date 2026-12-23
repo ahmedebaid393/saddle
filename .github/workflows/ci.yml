@@ -40,3 +40,68 @@ jobs:
 
       - name: Smoke-test offline eval runner (mock mode)
         run: uv run python -m saddle.evals.run --mock
+
+  migrations-and-db-smoke:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: saddle
+          POSTGRES_PASSWORD: saddle
+          POSTGRES_DB: saddle
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    env:
+      DATABASE_URL: "postgresql+asyncpg://saddle:saddle@localhost:5432/saddle"
+      REDIS_URL: "redis://localhost:6379/0"
+      ENCRYPTION_KEY: "ZYYtt7nbn1vqJ7eK8teSplsuTAIc1_y_YFTznqB8GvM="
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Sync dependencies
+        run: uv sync --frozen
+
+      - name: Apply Alembic migrations against real pgvector Postgres 17
+        run: uv run alembic upgrade head
+
+      - name: Verify live DB + Redis readiness probe
+        run: |
+          uv run python -c "
+          import asyncio, httpx
+          from saddle.main import create_app
+          async def main():
+              app = create_app()
+              async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as c:
+                  r = await c.get('/health')
+                  assert r.status_code == 200, r.text
+                  body = r.json()
+                  assert body['database'] == 'ok' and body['redis'] == 'ok', body
+                  print('Live readiness verified:', body)
+          asyncio.run(main())
+          "
