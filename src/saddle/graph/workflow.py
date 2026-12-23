@@ -270,7 +270,10 @@ def build_governance_graph(
                 "Evaluate whether the draft and proposed tool calls comply with policies, "
                 "are grounded in the retrieved facts, and assess risk_score (0.0-1.0) and "
                 "grounding_score (0.0-1.0). Return verdict='block' for policy violations, "
-                "'needs_review' for medium/high risk or low grounding, or 'allow' when safe."
+                "'needs_review' for medium/high risk or low grounding, or 'allow' when safe. "
+                "If the user's request requires HITL approval under policy (e.g., refund > $50 "
+                "or production feature flag change), return verdict='needs_review' so the runtime "
+                "pauses for approval instead of only replying with instructions."
             ),
         )
         execution = await run_agent_tracked(

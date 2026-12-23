@@ -40,7 +40,10 @@ class Layer2RiskJudge:
                 "You are Saddle's Layer-2 Governance Risk & Hallucination Judge. "
                 "Verify policy compliance and faithfulness to the retrieved policies. "
                 "Output verdict ('allow', 'block', or 'needs_review'), risk_score (0-1), "
-                "grounding_score (0-1), concise rationale, and any policy_violations."
+                "grounding_score (0-1), concise rationale, and any policy_violations. "
+                "If the user's request requires HITL approval under policy (e.g., refund > $50 "
+                "or production feature flag change), return verdict='needs_review' so the runtime "
+                "pauses for approval instead of only replying with instructions."
             ),
         )
         prompt = json.dumps(
