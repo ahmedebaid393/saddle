@@ -1,5 +1,6 @@
 import logging
 import uuid
+from contextlib import AsyncExitStack
 from typing import Any
 
 from arq.connections import RedisSettings
@@ -7,26 +8,38 @@ from redis.asyncio import Redis
 
 from saddle.config import get_settings
 from saddle.db.session import async_session_factory
+from saddle.graph.checkpointer import postgres_checkpointer
 from saddle.repositories.providers import ProviderRepository
 from saddle.repositories.runs import RunRepository
 from saddle.worker.events import RedisEventBus, RunEventPublisher
-from saddle.worker.executor import BaselineRunExecutor
+from saddle.worker.executor import LangGraphRunExecutor
 
 logger = logging.getLogger(__name__)
 
 
 async def startup(ctx: dict[str, Any]) -> None:
     settings = get_settings()
+    exit_stack = AsyncExitStack()
+    checkpointer = await exit_stack.enter_async_context(
+        postgres_checkpointer(settings.database_url)
+    )
+    redis_client = Redis.from_url(settings.redis_url, decode_responses=True)
+
     ctx["settings"] = settings
     ctx["session_factory"] = async_session_factory
-    ctx["redis_pubsub"] = Redis.from_url(settings.redis_url, decode_responses=True)
-    logger.info("Saddle ARQ worker started")
+    ctx["redis_pubsub"] = redis_client
+    ctx["checkpointer"] = checkpointer
+    ctx["exit_stack"] = exit_stack
+    logger.info("Saddle ARQ worker started with LangGraph Postgres checkpointer")
 
 
 async def shutdown(ctx: dict[str, Any]) -> None:
     redis_client: Redis | None = ctx.get("redis_pubsub")
     if redis_client is not None:
         await redis_client.aclose()
+    exit_stack: AsyncExitStack | None = ctx.get("exit_stack")
+    if exit_stack is not None:
+        await exit_stack.aclose()
     logger.info("Saddle ARQ worker shut down")
 
 
@@ -35,6 +48,7 @@ async def execute_governance_run(ctx: dict[str, Any], run_id: str) -> dict[str, 
     settings = ctx["settings"]
     session_factory = ctx["session_factory"]
     redis_client: Redis | None = ctx.get("redis_pubsub")
+    checkpointer = ctx.get("checkpointer")
     bus = RedisEventBus(redis_client) if redis_client is not None else None
 
     async with session_factory() as session:
@@ -49,13 +63,15 @@ async def execute_governance_run(ctx: dict[str, Any], run_id: str) -> dict[str, 
                 provider_repo=provider_repo,
                 publisher=publisher,
                 settings=settings,
+                checkpointer=checkpointer,
             )
         else:
-            executor = BaselineRunExecutor(
+            executor = LangGraphRunExecutor(
                 run_store=run_repo,
                 provider_store=provider_repo,
                 publisher=publisher,
                 settings=settings,
+                checkpointer=checkpointer,
             )
 
         updated = await executor.execute(parsed_run_id)

@@ -179,12 +179,20 @@ async def test_baseline_executor_updates_status_and_publishes_events() -> None:
         run, event_type="run.queued", event_payload={"namespace": "support"}
     )
 
-    test_model = TestModel(
+    draft_model = TestModel(
         custom_output_args={
-            "response": "Order #99 is shipped.",
+            "draft_response": "Order #99 is shipped.",
+            "proposed_tool_calls": [],
+            "reasoning": "Read-only status inquiry.",
+        }
+    )
+    judge_model = TestModel(
+        custom_output_args={
             "verdict": "allow",
             "risk_score": 0.05,
+            "grounding_score": 0.95,
             "rationale": "Read-only status inquiry.",
+            "policy_violations": [],
         }
     )
     executor = BaselineRunExecutor(
@@ -192,7 +200,8 @@ async def test_baseline_executor_updates_status_and_publishes_events() -> None:
         provider_store=_InMemoryProviderRepo(),
         publisher=publisher,
         settings=_make_settings(),
-        model_override=test_model,
+        draft_model_override=draft_model,
+        judge_model_override=judge_model,
     )
 
     completed = await executor.execute(created.id)
@@ -205,11 +214,10 @@ async def test_baseline_executor_updates_status_and_publishes_events() -> None:
     assert completed.latency_ms is not None
 
     event_types = [e.event_type for e in await run_repo.list_events(created.id)]
-    assert event_types == ["run.queued", "run.started", "run.completed"]
-    assert [ch for ch, _ in bus.published] == [
-        run_events_channel(created.id),
-        run_events_channel(created.id),
-    ]
+    assert event_types[0] == "run.queued"
+    assert event_types[1] == "run.started"
+    assert event_types[-1] == "run.completed"
+    assert all(ch == run_events_channel(created.id) for ch, _ in bus.published)
 
 
 async def test_baseline_executor_marks_failed_on_error() -> None:

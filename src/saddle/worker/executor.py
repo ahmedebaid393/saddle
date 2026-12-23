@@ -1,19 +1,29 @@
-import json
 import uuid
 from typing import Any, Literal, Protocol
 
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from pydantic import BaseModel, Field
-from pydantic_ai import Agent
 from pydantic_ai.models import Model
 
 from saddle.config import Settings
 from saddle.db.models import GovernanceRun
+from saddle.graph import (
+    AlertNotifierHook,
+    GovernanceState,
+    GraphRuntimeDeps,
+    InputGuardrailHook,
+    OutputGuardrailHook,
+    PolicyRetrieverHook,
+    ToolExecutorHook,
+    build_governance_graph,
+)
 from saddle.llm import (
+    LLMCallMetrics,
     RunMetricsAccumulator,
     build_model,
     resolve_provider_config,
-    run_agent_tracked,
 )
+from saddle.llm.metrics import TrackedProvider
 from saddle.llm.resolver import ProviderConfigStore
 from saddle.worker.events import RunEventPublisher
 
@@ -49,8 +59,15 @@ class DraftEvaluation(BaseModel):
     rationale: str = Field(description="Brief justification for the verdict and risk score")
 
 
-class BaselineRunExecutor:
-    """Initial worker executor before the full LangGraph workflow replaces it in Step 7."""
+def _aggregate_metrics(raw_metrics: list[dict[str, Any]]) -> RunMetricsAccumulator:
+    accumulator = RunMetricsAccumulator()
+    for item in raw_metrics:
+        accumulator.record(LLMCallMetrics(**item))
+    return accumulator
+
+
+class LangGraphRunExecutor:
+    """Executes governance runs through the checkpointed LangGraph state machine."""
 
     def __init__(
         self,
@@ -59,13 +76,101 @@ class BaselineRunExecutor:
         provider_store: ProviderConfigStore,
         publisher: RunEventPublisher,
         settings: Settings,
-        model_override: Model | None = None,
+        checkpointer: BaseCheckpointSaver[Any] | None = None,
+        draft_model_override: Model | None = None,
+        judge_model_override: Model | None = None,
+        policy_retriever: PolicyRetrieverHook | None = None,
+        input_guardrail: InputGuardrailHook | None = None,
+        output_guardrail: OutputGuardrailHook | None = None,
+        tool_executor: ToolExecutorHook | None = None,
+        alert_notifier: AlertNotifierHook | None = None,
     ) -> None:
         self._run_store = run_store
         self._provider_store = provider_store
         self._publisher = publisher
         self._settings = settings
-        self._model_override = model_override
+        self._checkpointer = checkpointer
+        self._draft_model_override = draft_model_override
+        self._judge_model_override = judge_model_override
+        self._policy_retriever = policy_retriever
+        self._input_guardrail = input_guardrail
+        self._output_guardrail = output_guardrail
+        self._tool_executor = tool_executor
+        self._alert_notifier = alert_notifier
+
+    async def _resolve_models(
+        self, run: GovernanceRun
+    ) -> tuple[Model, Model, TrackedProvider, str]:
+        if self._draft_model_override is not None:
+            draft_model = self._draft_model_override
+            judge_model = self._judge_model_override or self._draft_model_override
+            return draft_model, judge_model, "test", getattr(draft_model, "model_name", "test")
+
+        resolved = await resolve_provider_config(
+            self._provider_store,
+            self._settings,
+            provider_config_id=run.provider_config_id,
+        )
+        model = build_model(resolved)
+        return model, model, resolved.provider, resolved.model
+
+    def _build_graph(
+        self,
+        *,
+        draft_model: Model,
+        judge_model: Model,
+        provider_label: TrackedProvider,
+        model_name: str,
+    ) -> Any:
+        deps = GraphRuntimeDeps(
+            draft_model=draft_model,
+            judge_model=judge_model,
+            provider_label=provider_label,
+            model_name=model_name,
+            publisher=self._publisher,
+            policy_retriever=self._policy_retriever,
+            input_guardrail=self._input_guardrail,
+            output_guardrail=self._output_guardrail,
+            tool_executor=self._tool_executor,
+            alert_notifier=self._alert_notifier,
+        )
+        return build_governance_graph(deps, checkpointer=self._checkpointer)
+
+    async def _persist_graph_outcome(
+        self,
+        run_id: uuid.UUID,
+        result_state: GovernanceState,
+    ) -> GovernanceRun:
+        accumulator = _aggregate_metrics(result_state.get("metrics", []))
+        final_status = result_state.get("final_status", "completed")
+        verdict = result_state.get("verdict")
+        risk_score = result_state.get("risk_score")
+        revision_count = result_state.get("revision_count", 0)
+        final_output = result_state.get("final_output")
+
+        updated = await self._run_store.update_run(
+            run_id,
+            status=final_status,
+            verdict=verdict,
+            risk_score=risk_score,
+            revision_count=revision_count,
+            final_output=final_output,
+            token_usage=accumulator.to_token_usage_dict(),
+            estimated_cost_usd=accumulator.estimated_cost_usd,
+            latency_ms=accumulator.latency_ms,
+        )
+        if final_status in ("completed", "blocked"):
+            await self._publisher.emit(
+                run_id,
+                event_type=f"run.{final_status}",
+                node_name="graph",
+                payload={
+                    "verdict": verdict,
+                    "risk_score": risk_score,
+                    "latency_ms": accumulator.latency_ms,
+                },
+            )
+        return updated
 
     async def execute(self, run_id: uuid.UUID) -> GovernanceRun:
         run = await self._run_store.get_by_id(run_id)
@@ -81,62 +186,32 @@ class BaselineRunExecutor:
         )
 
         try:
-            if self._model_override is not None:
-                model = self._model_override
-                provider_label: Literal["openai", "anthropic", "gemini", "ollama", "test"] = "test"
-                model_name = getattr(model, "model_name", "test")
-            else:
-                resolved = await resolve_provider_config(
-                    self._provider_store,
-                    self._settings,
-                    provider_config_id=run.provider_config_id,
-                )
-                model = build_model(resolved)
-                provider_label = resolved.provider
-                model_name = resolved.model
-
-            agent: Agent[None, DraftEvaluation] = Agent(
-                model=model,
-                output_type=DraftEvaluation,
-                instructions=(
-                    f"You are Saddle's governance runtime for namespace '{run.namespace}'. "
-                    "Evaluate the request safely and return a structured response, verdict, "
-                    "risk_score (0.0-1.0), and brief rationale."
-                ),
-            )
-            prompt = json.dumps(run.input_payload, ensure_ascii=False)
-            execution = await run_agent_tracked(
-                agent,
-                prompt,
-                provider=provider_label,
+            draft_model, judge_model, provider_label, model_name = await self._resolve_models(run)
+            graph = self._build_graph(
+                draft_model=draft_model,
+                judge_model=judge_model,
+                provider_label=provider_label,
                 model_name=model_name,
             )
 
-            accumulator = RunMetricsAccumulator()
-            accumulator.record(execution.metrics)
+            config = {"configurable": {"thread_id": str(run_id)}}
+            existing_snapshot = (
+                await graph.aget_state(config) if self._checkpointer is not None else None
+            )
+            graph_input: GovernanceState | None
+            if existing_snapshot is not None and existing_snapshot.next:
+                # Crash recovery: resume from last completed checkpoint node.
+                graph_input = None
+            else:
+                graph_input = GovernanceState(
+                    run_id=str(run_id),
+                    namespace=run.namespace,
+                    input_payload=run.input_payload,
+                    revision_count=run.revision_count,
+                )
 
-            final_status = "blocked" if execution.output.verdict == "block" else "completed"
-            updated = await self._run_store.update_run(
-                run_id,
-                status=final_status,
-                verdict=execution.output.verdict,
-                risk_score=execution.output.risk_score,
-                final_output=execution.output.model_dump(),
-                token_usage=accumulator.to_token_usage_dict(),
-                estimated_cost_usd=accumulator.estimated_cost_usd,
-                latency_ms=accumulator.latency_ms,
-            )
-            await self._publisher.emit(
-                run_id,
-                event_type=f"run.{final_status}",
-                node_name="worker",
-                payload={
-                    "verdict": execution.output.verdict,
-                    "risk_score": execution.output.risk_score,
-                    "latency_ms": accumulator.latency_ms,
-                },
-            )
-            return updated
+            result_state: GovernanceState = await graph.ainvoke(graph_input, config=config)
+            return await self._persist_graph_outcome(run_id, result_state)
         except Exception as exc:
             await self._run_store.update_run(
                 run_id,
@@ -150,3 +225,7 @@ class BaselineRunExecutor:
                 payload={"error": str(exc)},
             )
             raise
+
+
+# Backwards-compatible alias for earlier references
+BaselineRunExecutor = LangGraphRunExecutor

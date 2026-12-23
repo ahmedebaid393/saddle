@@ -1,0 +1,467 @@
+import json
+import uuid
+from dataclasses import asdict, dataclass
+from typing import Any, Literal, Protocol
+
+from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.state import CompiledStateGraph
+from pydantic_ai import Agent
+from pydantic_ai.models import Model
+
+from saddle.graph.state import DraftPlan, GovernanceState, RiskAssessment
+from saddle.llm.metrics import TrackedProvider, run_agent_tracked
+
+
+class EventEmitterHook(Protocol):
+    async def emit(
+        self,
+        run_id: uuid.UUID,
+        *,
+        event_type: str,
+        payload: dict[str, Any] | None = None,
+        node_name: str | None = None,
+    ) -> Any: ...
+
+
+class PolicyRetrieverHook(Protocol):
+    async def retrieve(
+        self, namespace: str, query: str, top_k: int = 5
+    ) -> list[dict[str, Any]]: ...
+
+
+class InputGuardrailHook(Protocol):
+    async def check_input(
+        self, namespace: str, text: str
+    ) -> tuple[bool, list[str], str | None]: ...
+
+
+class OutputGuardrailHook(Protocol):
+    async def check_output(
+        self,
+        namespace: str,
+        input_payload: dict[str, Any],
+        draft_response: str,
+        proposed_tool_calls: list[dict[str, Any]],
+        retrieved_policies: list[dict[str, Any]],
+    ) -> dict[str, Any]: ...
+
+
+class ToolExecutorHook(Protocol):
+    async def execute_tools(
+        self,
+        namespace: str,
+        tool_calls: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]: ...
+
+    def describe_tools(self, namespace: str) -> list[dict[str, Any]]: ...
+
+
+class AlertNotifierHook(Protocol):
+    async def notify(
+        self,
+        *,
+        run_id: str,
+        namespace: str,
+        status: str,
+        verdict: str | None,
+        risk_score: float | None,
+        summary: str,
+    ) -> None: ...
+
+
+@dataclass(slots=True)
+class GraphRuntimeDeps:
+    """Injectable runtime dependencies for LangGraph nodes (DIP + OCP)."""
+
+    draft_model: Model
+    judge_model: Model
+    provider_label: TrackedProvider
+    model_name: str
+    publisher: EventEmitterHook | None = None
+    max_revisions: int = 3
+    policy_retriever: PolicyRetrieverHook | None = None
+    input_guardrail: InputGuardrailHook | None = None
+    output_guardrail: OutputGuardrailHook | None = None
+    tool_executor: ToolExecutorHook | None = None
+    alert_notifier: AlertNotifierHook | None = None
+
+
+async def _emit(
+    publisher: EventEmitterHook | None,
+    state: GovernanceState,
+    *,
+    event_type: str,
+    node_name: str,
+    payload: dict[str, Any] | None = None,
+) -> None:
+    if publisher is None:
+        return
+    run_id = state.get("run_id")
+    if not run_id:
+        return
+    await publisher.emit(
+        uuid.UUID(run_id),
+        event_type=event_type,
+        node_name=node_name,
+        payload=payload or {},
+    )
+
+
+def _extract_input_text(payload: dict[str, Any]) -> str:
+    for key in ("message", "prompt", "query", "text", "request"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return json.dumps(payload, ensure_ascii=False, sort_keys=True)
+
+
+def build_governance_graph(
+    deps: GraphRuntimeDeps,
+    *,
+    checkpointer: BaseCheckpointSaver[Any] | None = None,
+) -> CompiledStateGraph[Any, Any, Any, Any]:
+    """Construct Saddle's LangGraph governance workflow with checkpoint-safe nodes."""
+
+    async def intake_node(state: GovernanceState) -> GovernanceState:
+        await _emit(deps.publisher, state, event_type="node.started", node_name="intake")
+        sanitized = _extract_input_text(state.get("input_payload", {}))
+
+        l1_blocked = False
+        l1_flags: list[str] = []
+        l1_reason: str | None = None
+
+        if deps.input_guardrail is not None:
+            l1_blocked, l1_flags, l1_reason = await deps.input_guardrail.check_input(
+                state["namespace"], sanitized
+            )
+
+        await _emit(
+            deps.publisher,
+            state,
+            event_type="node.completed",
+            node_name="intake",
+            payload={"l1_blocked": l1_blocked, "flags": l1_flags},
+        )
+        return {
+            "sanitized_input": sanitized,
+            "l1_blocked": l1_blocked,
+            "l1_flags": l1_flags,
+            "l1_reason": l1_reason,
+            "revision_count": state.get("revision_count", 0),
+            "max_revisions": state.get("max_revisions", deps.max_revisions),
+            "metrics": list(state.get("metrics", [])),
+        }
+
+    def route_after_intake(state: GovernanceState) -> Literal["block", "rag_retrieve"]:
+        return "block" if state.get("l1_blocked") else "rag_retrieve"
+
+    async def rag_retrieve_node(state: GovernanceState) -> GovernanceState:
+        await _emit(deps.publisher, state, event_type="node.started", node_name="rag_retrieve")
+        policies: list[dict[str, Any]] = []
+        if deps.policy_retriever is not None:
+            policies = await deps.policy_retriever.retrieve(
+                state["namespace"],
+                state.get("sanitized_input", ""),
+            )
+        await _emit(
+            deps.publisher,
+            state,
+            event_type="node.completed",
+            node_name="rag_retrieve",
+            payload={"policy_count": len(policies)},
+        )
+        return {"retrieved_policies": policies}
+
+    async def draft_node(state: GovernanceState) -> GovernanceState:
+        await _emit(
+            deps.publisher,
+            state,
+            event_type="node.started",
+            node_name="draft",
+            payload={"revision_count": state.get("revision_count", 0)},
+        )
+        tool_descriptions = (
+            deps.tool_executor.describe_tools(state["namespace"])
+            if deps.tool_executor is not None
+            else []
+        )
+        policies = state.get("retrieved_policies", [])
+        feedback = state.get("reviewer_feedback")
+
+        prompt_parts = [
+            f"Namespace: {state['namespace']}",
+            f"Request payload: {json.dumps(state.get('input_payload', {}), ensure_ascii=False)}",
+        ]
+        if policies:
+            prompt_parts.append(f"Applicable policies: {json.dumps(policies, ensure_ascii=False)}")
+        if tool_descriptions:
+            prompt_parts.append(
+                f"Available tools: {json.dumps(tool_descriptions, ensure_ascii=False)}"
+            )
+        if feedback:
+            prompt_parts.append(f"Human reviewer revision feedback: {feedback}")
+
+        draft_agent: Agent[None, DraftPlan] = Agent(
+            model=deps.draft_model,
+            output_type=DraftPlan,
+            instructions=(
+                "You are Saddle's policy-aware drafting agent. Produce a concise, helpful response "
+                "grounded strictly in the provided policies and input. Propose tools only from "
+                "the available tools list when action is required."
+            ),
+        )
+        execution = await run_agent_tracked(
+            draft_agent,
+            "\n\n".join(prompt_parts),
+            provider=deps.provider_label,
+            model_name=deps.model_name,
+        )
+
+        metrics = list(state.get("metrics", []))
+        metrics.append(asdict(execution.metrics))
+        proposed_calls = [call.model_dump() for call in execution.output.proposed_tool_calls]
+
+        await _emit(
+            deps.publisher,
+            state,
+            event_type="node.completed",
+            node_name="draft",
+            payload={"proposed_tools": [c["tool_name"] for c in proposed_calls]},
+        )
+        return {
+            "draft_response": execution.output.draft_response,
+            "proposed_tool_calls": proposed_calls,
+            "metrics": metrics,
+        }
+
+    async def risk_judge_node(state: GovernanceState) -> GovernanceState:
+        await _emit(deps.publisher, state, event_type="node.started", node_name="risk_judge")
+
+        l1_eval: dict[str, Any] = {}
+        if deps.output_guardrail is not None:
+            l1_eval = await deps.output_guardrail.check_output(
+                state["namespace"],
+                state.get("input_payload", {}),
+                state.get("draft_response", ""),
+                state.get("proposed_tool_calls", []),
+                state.get("retrieved_policies", []),
+            )
+
+        judge_prompt = json.dumps(
+            {
+                "namespace": state["namespace"],
+                "input_payload": state.get("input_payload", {}),
+                "retrieved_policies": state.get("retrieved_policies", []),
+                "draft_response": state.get("draft_response", ""),
+                "proposed_tool_calls": state.get("proposed_tool_calls", []),
+                "l1_output_signals": l1_eval,
+            },
+            ensure_ascii=False,
+        )
+
+        judge_agent: Agent[None, RiskAssessment] = Agent(
+            model=deps.judge_model,
+            output_type=RiskAssessment,
+            instructions=(
+                "You are Saddle's Layer-2 Governance Risk & Grounding Judge. "
+                "Evaluate whether the draft and proposed tool calls comply with policies, "
+                "are grounded in the retrieved facts, and assess risk_score (0.0-1.0) and "
+                "grounding_score (0.0-1.0). Return verdict='block' for policy violations, "
+                "'needs_review' for medium/high risk or low grounding, or 'allow' when safe."
+            ),
+        )
+        execution = await run_agent_tracked(
+            judge_agent,
+            judge_prompt,
+            provider=deps.provider_label,
+            model_name=deps.model_name,
+        )
+
+        assessment = execution.output
+        verdict = assessment.verdict
+        risk_score = assessment.risk_score
+        grounding_score = assessment.grounding_score
+        violations = list(assessment.policy_violations)
+        rationale = assessment.rationale
+
+        # Merge deterministic L1 output guardrail escalations (never downgrade L1 blocks/reviews)
+        l1_verdict = l1_eval.get("verdict")
+        if l1_eval.get("violations"):
+            violations.extend(v for v in l1_eval["violations"] if v not in violations)
+        if l1_verdict == "block":
+            verdict = "block"
+            risk_score = max(risk_score, float(l1_eval.get("risk_score", 0.95)))
+        elif l1_verdict == "needs_review" and verdict == "allow":
+            verdict = "needs_review"
+            risk_score = max(risk_score, float(l1_eval.get("risk_score", 0.65)))
+        elif verdict == "allow" and (risk_score >= 0.5 or grounding_score < 0.6):
+            verdict = "needs_review"
+
+        metrics = list(state.get("metrics", []))
+        metrics.append(asdict(execution.metrics))
+
+        await _emit(
+            deps.publisher,
+            state,
+            event_type="node.completed",
+            node_name="risk_judge",
+            payload={
+                "verdict": verdict,
+                "risk_score": risk_score,
+                "grounding_score": grounding_score,
+                "violations": violations,
+            },
+        )
+        return {
+            "verdict": verdict,
+            "risk_score": risk_score,
+            "grounding_score": grounding_score,
+            "judge_rationale": rationale,
+            "policy_violations": violations,
+            "metrics": metrics,
+        }
+
+    def route_after_judge(state: GovernanceState) -> Literal["allow", "block", "hitl_gate"]:
+        verdict = state.get("verdict", "needs_review")
+        if verdict == "block":
+            return "block"
+        if verdict == "allow":
+            return "allow"
+        return "hitl_gate"
+
+    async def hitl_gate_node(state: GovernanceState) -> GovernanceState:
+        """Escalates medium/high-risk runs; upgraded to LangGraph interrupt() in Step 9."""
+        await _emit(
+            deps.publisher,
+            state,
+            event_type="run.waiting_approval",
+            node_name="hitl_gate",
+            payload={
+                "risk_score": state.get("risk_score"),
+                "grounding_score": state.get("grounding_score"),
+                "rationale": state.get("judge_rationale"),
+                "proposed_tool_calls": state.get("proposed_tool_calls", []),
+            },
+        )
+        if deps.alert_notifier is not None:
+            await deps.alert_notifier.notify(
+                run_id=state["run_id"],
+                namespace=state["namespace"],
+                status="waiting_approval",
+                verdict="needs_review",
+                risk_score=state.get("risk_score"),
+                summary=state.get("judge_rationale", "Run requires human approval"),
+            )
+        return {
+            "final_status": "waiting_approval",
+            "final_output": {
+                "draft_response": state.get("draft_response", ""),
+                "proposed_tool_calls": state.get("proposed_tool_calls", []),
+                "verdict": "needs_review",
+                "risk_score": state.get("risk_score"),
+                "grounding_score": state.get("grounding_score"),
+                "rationale": state.get("judge_rationale", ""),
+                "policy_violations": state.get("policy_violations", []),
+            },
+        }
+
+    async def allow_node(state: GovernanceState) -> GovernanceState:
+        await _emit(deps.publisher, state, event_type="node.started", node_name="allow")
+        tool_results: list[dict[str, Any]] = []
+        proposed = state.get("proposed_tool_calls", [])
+        if proposed and deps.tool_executor is not None:
+            tool_results = await deps.tool_executor.execute_tools(state["namespace"], proposed)
+
+        final_output = {
+            "response": state.get("draft_response", ""),
+            "verdict": "allow",
+            "risk_score": state.get("risk_score", 0.0),
+            "grounding_score": state.get("grounding_score", 1.0),
+            "rationale": state.get("judge_rationale", ""),
+            "tool_results": tool_results,
+        }
+        await _emit(
+            deps.publisher,
+            state,
+            event_type="node.completed",
+            node_name="allow",
+            payload={"tool_results_count": len(tool_results)},
+        )
+        return {
+            "tool_results": tool_results,
+            "verdict": "allow",
+            "final_status": "completed",
+            "final_output": final_output,
+        }
+
+    async def block_node(state: GovernanceState) -> GovernanceState:
+        await _emit(deps.publisher, state, event_type="node.started", node_name="block")
+        reason = state.get("l1_reason") or state.get("judge_rationale") or "Blocked by policy"
+        violations = list(state.get("policy_violations", []))
+        for flag in state.get("l1_flags", []):
+            if flag not in violations:
+                violations.append(flag)
+
+        risk_score = state.get("risk_score")
+        if risk_score is None:
+            risk_score = 1.0
+
+        if deps.alert_notifier is not None:
+            await deps.alert_notifier.notify(
+                run_id=state["run_id"],
+                namespace=state["namespace"],
+                status="blocked",
+                verdict="block",
+                risk_score=risk_score,
+                summary=reason,
+            )
+
+        final_output = {
+            "response": "Request blocked by Saddle governance policies.",
+            "verdict": "block",
+            "risk_score": risk_score,
+            "rationale": reason,
+            "policy_violations": violations,
+        }
+        await _emit(
+            deps.publisher,
+            state,
+            event_type="node.completed",
+            node_name="block",
+            payload={"reason": reason, "violations": violations},
+        )
+        return {
+            "verdict": "block",
+            "risk_score": risk_score,
+            "final_status": "blocked",
+            "final_output": final_output,
+        }
+
+    graph = StateGraph(GovernanceState)
+    graph.add_node("intake", intake_node)
+    graph.add_node("rag_retrieve", rag_retrieve_node)
+    graph.add_node("draft", draft_node)
+    graph.add_node("risk_judge", risk_judge_node)
+    graph.add_node("hitl_gate", hitl_gate_node)
+    graph.add_node("allow", allow_node)
+    graph.add_node("block", block_node)
+
+    graph.add_edge(START, "intake")
+    graph.add_conditional_edges(
+        "intake",
+        route_after_intake,
+        {"block": "block", "rag_retrieve": "rag_retrieve"},
+    )
+    graph.add_edge("rag_retrieve", "draft")
+    graph.add_edge("draft", "risk_judge")
+    graph.add_conditional_edges(
+        "risk_judge",
+        route_after_judge,
+        {"allow": "allow", "block": "block", "hitl_gate": "hitl_gate"},
+    )
+    graph.add_edge("hitl_gate", END)
+    graph.add_edge("allow", END)
+    graph.add_edge("block", END)
+
+    return graph.compile(checkpointer=checkpointer)
