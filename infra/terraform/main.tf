@@ -3,7 +3,10 @@
 # -----------------------------------------------------------------------------
 resource "aws_s3_bucket" "artifacts" {
   bucket        = var.bucket_name
-  force_destroy = true
+  force_destroy = var.s3_force_destroy
+
+  # Enable lifecycle prevent_destroy in production state backends:
+  # lifecycle { prevent_destroy = true }
 }
 
 resource "aws_s3_bucket_versioning" "artifacts" {
@@ -19,7 +22,10 @@ resource "aws_s3_bucket_versioning" "artifacts" {
 # -----------------------------------------------------------------------------
 resource "aws_secretsmanager_secret" "master_encryption_key" {
   name                    = "saddle/master-encryption-key"
-  recovery_window_in_days = 0
+  recovery_window_in_days = var.secret_recovery_window_days
+
+  # Enable lifecycle prevent_destroy in production state backends:
+  # lifecycle { prevent_destroy = true }
 }
 
 resource "aws_secretsmanager_secret_version" "master_encryption_key" {
