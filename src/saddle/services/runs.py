@@ -3,6 +3,7 @@ import uuid
 from saddle.db.models import GovernanceRun, HumanDecision
 from saddle.exceptions import ConflictError, NotFoundError, RateLimitExceededError
 from saddle.infra.ratelimit import RateLimiter
+from saddle.repositories.budgets import BudgetLedger
 from saddle.repositories.profiles import PolicyProfileRepository
 from saddle.repositories.providers import ProviderRepository
 from saddle.repositories.runs import RunRepository
@@ -27,6 +28,9 @@ class RunService:
         max_revisions: int = 3,
         profile_repo: PolicyProfileRepository | None = None,
         rate_limiter: RateLimiter | None = None,
+        budget_ledger: BudgetLedger | None = None,
+        default_estimated_cost_usd: float = 0.05,
+        budget_reservation_ttl_seconds: int = 900,
     ) -> None:
         self._run_repo = run_repo
         self._provider_repo = provider_repo
@@ -34,6 +38,9 @@ class RunService:
         self._max_revisions = max_revisions
         self._profile_repo = profile_repo
         self._rate_limiter = rate_limiter
+        self._budget_ledger = budget_ledger
+        self._default_estimated_cost_usd = default_estimated_cost_usd
+        self._budget_reservation_ttl_seconds = budget_reservation_ttl_seconds
 
     async def _get_by_idempotency(self, key: str, tenant_id: str) -> GovernanceRun | None:
         try:
@@ -80,15 +87,24 @@ class RunService:
                 limit_rpm=rpm_limit,
             )
 
-        if profile is not None and profile.monthly_budget_usd is not None:
+        estimated_cost = (
+            payload.estimated_cost_usd
+            if payload.estimated_cost_usd is not None
+            else self._default_estimated_cost_usd
+        )
+        if (
+            self._budget_ledger is None
+            and profile is not None
+            and profile.monthly_budget_usd is not None
+        ):
             spend_getter = getattr(self._run_repo, "get_monthly_spend_usd", None)
             if spend_getter is not None:
                 spent = await spend_getter(tenant_id=tenant_id, namespace=payload.namespace)
-                if spent >= profile.monthly_budget_usd:
+                if spent + estimated_cost > profile.monthly_budget_usd + 1e-9:
                     raise RateLimitExceededError(
-                        f"Monthly budget (${profile.monthly_budget_usd:.2f}) exceeded for "
-                        f"tenant '{tenant_id}' namespace '{payload.namespace}' "
-                        f"(current spend: ${spent:.4f})"
+                        f"Monthly budget (${profile.monthly_budget_usd:.2f}) would be exceeded "
+                        f"for tenant '{tenant_id}' namespace '{payload.namespace}' "
+                        f"(current=${spent:.4f}, estimated=${estimated_cost:.4f})"
                     )
 
         if payload.provider_config_id is not None:
@@ -134,6 +150,26 @@ class RunService:
                 if existing is not None:
                     return RunResponse.model_validate(existing)
             raise
+
+        if (
+            self._budget_ledger is not None
+            and profile is not None
+            and profile.monthly_budget_usd is not None
+        ):
+            try:
+                await self._budget_ledger.reserve_for_run(
+                    tenant_id=tenant_id,
+                    namespace=payload.namespace,
+                    run_id=created.id,
+                    estimated_usd=estimated_cost,
+                    monthly_budget_usd=profile.monthly_budget_usd,
+                    ttl_seconds=self._budget_reservation_ttl_seconds,
+                )
+            except RateLimitExceededError:
+                delete_fn = getattr(self._run_repo, "delete", None)
+                if delete_fn is not None:
+                    await delete_fn(created)
+                raise
 
         if self._job_queue is not None:
             await self._job_queue.enqueue_run(created.id)

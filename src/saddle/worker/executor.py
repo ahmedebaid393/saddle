@@ -30,6 +30,7 @@ from saddle.llm.metrics import TrackedProvider
 from saddle.llm.resolver import ProviderConfigStore
 from saddle.logging import bind_run_id
 from saddle.observability import record_run_metrics
+from saddle.repositories.budgets import BudgetLedger
 from saddle.tools import create_default_tool_registry
 from saddle.worker.events import RunEventPublisher
 
@@ -94,12 +95,14 @@ class LangGraphRunExecutor:
         alert_notifier: AlertNotifierHook | None = None,
         encryption_key: str | None = None,
         max_revisions_override: int | None = None,
+        budget_ledger: BudgetLedger | None = None,
     ) -> None:
         self._run_store = run_store
         self._provider_store = provider_store
         self._publisher = publisher
         self._settings = settings
         self._encryption_key = encryption_key
+        self._budget_ledger = budget_ledger
         self._max_revisions = (
             max_revisions_override if max_revisions_override is not None else settings.max_revisions
         )
@@ -244,6 +247,10 @@ class LangGraphRunExecutor:
             cost_usd=accumulator.estimated_cost_usd,
         )
         if final_status in ("completed", "blocked"):
+            if self._budget_ledger is not None:
+                await self._budget_ledger.reconcile_run(
+                    run_id, actual_usd=accumulator.estimated_cost_usd
+                )
             await self._publisher.emit(
                 run_id,
                 event_type=f"run.{final_status}",

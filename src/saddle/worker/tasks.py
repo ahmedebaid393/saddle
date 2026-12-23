@@ -15,6 +15,7 @@ from saddle.guardrails import Layer1InputGuardrail, Layer1OutputGuardrail
 from saddle.infra.aws import AWSClientAdapter
 from saddle.logging import configure_logging
 from saddle.rag import PgVectorPolicyRetriever, get_default_embedder
+from saddle.repositories.budgets import BudgetReservationRepository
 from saddle.repositories.connectors import ToolConnectorRepository
 from saddle.repositories.policies import PolicyRepository
 from saddle.repositories.profiles import PolicyProfileRepository
@@ -154,6 +155,7 @@ async def _build_executor_for_run(
         tool_executor=tool_registry,
         encryption_key=encryption_key,
         max_revisions_override=max_revisions_override,
+        budget_ledger=BudgetReservationRepository(session),
     )
 
 

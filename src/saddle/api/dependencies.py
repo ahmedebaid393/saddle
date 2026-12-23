@@ -9,6 +9,7 @@ from saddle.db.session import get_db
 from saddle.infra.aws import AWSClientAdapter
 from saddle.infra.ratelimit import RedisRateLimiter
 from saddle.rag import EmbeddingProvider, get_default_embedder
+from saddle.repositories.budgets import BudgetReservationRepository
 from saddle.repositories.policies import PolicyRepository
 from saddle.repositories.profiles import PolicyProfileRepository
 from saddle.repositories.providers import ProviderRepository
@@ -91,6 +92,9 @@ def get_run_service(
         max_revisions=settings.max_revisions,
         profile_repo=PolicyProfileRepository(db),
         rate_limiter=RedisRateLimiter(redis_client),
+        budget_ledger=BudgetReservationRepository(db),
+        default_estimated_cost_usd=settings.default_estimated_run_cost_usd,
+        budget_reservation_ttl_seconds=settings.budget_reservation_ttl_seconds,
     )
 
 

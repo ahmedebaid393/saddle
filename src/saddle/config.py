@@ -27,6 +27,8 @@ class Settings(BaseSettings):
     default_llm_model: str = "qwen2.5-coder:14b"
     ollama_base_url: str = "http://localhost:11434"
     max_revisions: int = 3
+    default_estimated_run_cost_usd: float = 0.05
+    budget_reservation_ttl_seconds: int = 900
 
     gemini_api_key: SecretStr | None = None
     openai_api_key: SecretStr | None = None

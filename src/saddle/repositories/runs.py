@@ -200,6 +200,10 @@ class RunRepository:
         )
         return list((await self._db.scalars(stmt)).all())
 
+    async def delete(self, run: GovernanceRun) -> None:
+        await self._db.delete(run)
+        await self._db.commit()
+
     async def get_monthly_spend_usd(self, *, tenant_id: str, namespace: str) -> float:
         now = datetime.now(UTC)
         month_start = datetime(now.year, now.month, 1, tzinfo=UTC)

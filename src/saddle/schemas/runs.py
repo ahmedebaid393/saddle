@@ -15,6 +15,7 @@ class RunCreate(BaseModel):
     input_payload: dict[str, Any]
     provider_config_id: uuid.UUID | None = None
     execution_mode: ExecutionMode = "execute"
+    estimated_cost_usd: float | None = Field(default=None, ge=0.0, le=10_000.0)
 
     @field_validator("input_payload")
     @classmethod
