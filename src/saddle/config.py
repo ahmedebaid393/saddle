@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     # Fail closed by default; set AUTH_ENABLED=false explicitly only for local/development.
     auth_enabled: bool = True
     admin_bootstrap_key: SecretStr | None = None
+    admin_bootstrap_mode: Literal["one_time", "break_glass"] = "one_time"
 
     default_llm_provider: ProviderType = "ollama"
     default_llm_model: str = "qwen2.5-coder:14b"

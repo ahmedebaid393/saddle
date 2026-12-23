@@ -2,6 +2,7 @@ import uuid
 from datetime import UTC, datetime
 
 import httpx
+import pytest
 from cryptography.fernet import Fernet
 from pydantic import SecretStr
 
@@ -209,3 +210,69 @@ async def test_rbac_blocks_runner_from_admin_and_decision_and_stamps_reviewer() 
         )
         assert r_ok.status_code == 202
         assert r_ok.json()["reviewer"] == "tenant-a:alice"
+
+
+async def test_one_time_bootstrap_key_disabled_after_admin_key_exists(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import saddle.api.auth as auth_mod
+    from saddle.exceptions import UnauthorizedError
+
+    bootstrap = "b" * 32
+    has_admin = False
+
+    class _FakeRepo:
+        def __init__(self, _db: object) -> None:
+            return None
+
+        async def has_active_admin_key(self) -> bool:
+            return has_admin
+
+        async def get_active_by_hash(self, _h: str) -> None:
+            return None
+
+    monkeypatch.setattr(auth_mod, "ApiKeyRepository", _FakeRepo)
+    one_time_settings = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        environment="production",
+        auth_enabled=True,
+        database_url="postgresql+asyncpg://prod:str0ng-p4ss@db.internal:5432/saddle",
+        encryption_key=SecretStr(Fernet.generate_key().decode()),
+        admin_bootstrap_key=SecretStr(bootstrap),
+        admin_bootstrap_mode="one_time",
+    )
+
+    # First call (no active admin key yet) -> allowed
+    ctx = await auth_mod.get_auth_context(
+        settings=one_time_settings,
+        db=object(),  # type: ignore[arg-type]
+        x_api_key=bootstrap,
+        authorization=None,
+        x_tenant_id="acme",
+    )
+    assert ctx.principal == "bootstrap-admin"
+    assert ctx.role == "admin"
+
+    # Once an active DB admin key exists -> one-time bootstrap key is REJECTED
+    has_admin = True
+    with pytest.raises(UnauthorizedError, match="One-time bootstrap key is disabled"):
+        await auth_mod.get_auth_context(
+            settings=one_time_settings,
+            db=object(),  # type: ignore[arg-type]
+            x_api_key=bootstrap,
+            authorization=None,
+            x_tenant_id="acme",
+        )
+
+    # Explicit break_glass mode remains usable (and logs warning)
+    break_glass_settings = one_time_settings.model_copy(
+        update={"admin_bootstrap_mode": "break_glass"}
+    )
+    bg_ctx = await auth_mod.get_auth_context(
+        settings=break_glass_settings,
+        db=object(),  # type: ignore[arg-type]
+        x_api_key=bootstrap,
+        authorization=None,
+        x_tenant_id="acme",
+    )
+    assert bg_ctx.principal == "bootstrap-admin"

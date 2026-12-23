@@ -1,4 +1,5 @@
 import hmac
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Annotated
@@ -12,6 +13,8 @@ from saddle.exceptions import ForbiddenError, UnauthorizedError
 from saddle.repositories.auth import ApiKeyRepository
 from saddle.schemas.auth import RoleType
 from saddle.services.auth import hash_api_key
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,10 +59,24 @@ async def get_auth_context(
     if raw_key is None:
         raise UnauthorizedError("Missing API key (provide X-API-Key or Authorization: Bearer)")
 
+    repo = ApiKeyRepository(db)
     if settings.admin_bootstrap_key is not None:
         bootstrap = settings.admin_bootstrap_key.get_secret_value()
         if bootstrap and hmac.compare_digest(raw_key, bootstrap):
+            if settings.admin_bootstrap_mode == "one_time" and await repo.has_active_admin_key():
+                logger.warning(
+                    "Rejected one-time ADMIN_BOOTSTRAP_KEY because an active DB admin key exists"
+                )
+                raise UnauthorizedError(
+                    "One-time bootstrap key is disabled after an admin API key exists; "
+                    "use your issued admin API key"
+                )
             tenant = x_tenant_id.strip() if x_tenant_id and x_tenant_id.strip() else "default"
+            logger.warning(
+                "ADMIN_BOOTSTRAP_KEY used (mode=%s, tenant_id=%s)",
+                settings.admin_bootstrap_mode,
+                tenant,
+            )
             return AuthContext(
                 tenant_id=tenant,
                 principal="bootstrap-admin",
@@ -67,7 +84,6 @@ async def get_auth_context(
                 auth_enabled=True,
             )
 
-    repo = ApiKeyRepository(db)
     key_row = await repo.get_active_by_hash(hash_api_key(raw_key))
     if key_row is None:
         raise UnauthorizedError("Invalid or revoked API key")

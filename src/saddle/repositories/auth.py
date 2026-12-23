@@ -21,6 +21,10 @@ class ApiKeyRepository:
         stmt = select(ApiKey).where(ApiKey.key_hash == key_hash, ApiKey.is_active.is_(True))
         return await self._db.scalar(stmt)
 
+    async def has_active_admin_key(self) -> bool:
+        stmt = select(ApiKey.id).where(ApiKey.role == "admin", ApiKey.is_active.is_(True)).limit(1)
+        return (await self._db.scalar(stmt)) is not None
+
     async def touch_last_used(self, key: ApiKey) -> None:
         key.last_used_at = datetime.now(UTC)
         await self._db.commit()
