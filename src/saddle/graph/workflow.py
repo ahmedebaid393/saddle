@@ -407,15 +407,18 @@ def build_governance_graph(
         await _emit(deps.publisher, state, event_type="node.started", node_name="allow")
         tool_results: list[dict[str, Any]] = []
         proposed = state.get("proposed_tool_calls", [])
-        if proposed and deps.tool_executor is not None:
+        advisory_mode = state.get("input_payload", {}).get("_execution_mode") == "advisory"
+        if proposed and not advisory_mode and deps.tool_executor is not None:
             tool_results = await deps.tool_executor.execute_tools(state["namespace"], proposed)
 
         final_output = {
             "response": state.get("draft_response", ""),
             "verdict": "allow",
+            "execution_mode": "advisory" if advisory_mode else "execute",
             "risk_score": state.get("risk_score", 0.0),
             "grounding_score": state.get("grounding_score", 1.0),
             "rationale": state.get("judge_rationale", ""),
+            "approved_tool_calls": proposed if advisory_mode else [],
             "tool_results": tool_results,
         }
         await _emit(

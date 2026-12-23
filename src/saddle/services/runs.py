@@ -71,11 +71,14 @@ class RunService:
                 raise NotFoundError("Provider config not found")
 
         sanitized_payload, ingress_pii_flags = sanitize_payload_pii(payload.input_payload)
-        if ingress_pii_flags and isinstance(sanitized_payload, dict):
-            sanitized_payload = {
-                **sanitized_payload,
-                "_ingress_pii_flags": ingress_pii_flags,
-            }
+        if isinstance(sanitized_payload, dict):
+            extras: dict[str, object] = {}
+            if ingress_pii_flags:
+                extras["_ingress_pii_flags"] = ingress_pii_flags
+            if payload.execution_mode == "advisory":
+                extras["_execution_mode"] = "advisory"
+            if extras:
+                sanitized_payload = {**sanitized_payload, **extras}
 
         run = GovernanceRun(
             tenant_id=tenant_id,

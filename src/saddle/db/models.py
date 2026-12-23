@@ -234,3 +234,38 @@ class PolicyProfile(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
     )
+
+
+class ToolConnector(Base):
+    __tablename__ = "tool_connectors"
+    __table_args__ = (
+        UniqueConstraint(
+            "tenant_id", "namespace", "name", name="uq_tool_connectors_tenant_ns_name"
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[str] = mapped_column(
+        String(64), default="default", server_default="default", nullable=False, index=True
+    )
+    namespace: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    description: Mapped[str] = mapped_column(Text, default="", server_default="", nullable=False)
+    endpoint_url: Mapped[str] = mapped_column(String(512), nullable=False)
+    encrypted_signing_secret: Mapped[str | None] = mapped_column(Text, nullable=True)
+    risk_level: Mapped[str] = mapped_column(
+        String(16), default="high", server_default="high", nullable=False
+    )
+    parameters_schema: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    timeout_seconds: Mapped[float] = mapped_column(
+        Float, default=10.0, server_default="10.0", nullable=False
+    )
+    is_active: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default="true", nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
