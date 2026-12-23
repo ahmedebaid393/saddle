@@ -1,16 +1,30 @@
+import json
 import uuid
 from datetime import datetime
 from typing import Any, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 DecisionAction = Literal["approve", "reject", "revise"]
+ExecutionMode = Literal["execute", "advisory"]
+MAX_INPUT_PAYLOAD_BYTES = 65_536
 
 
 class RunCreate(BaseModel):
     namespace: str = Field(min_length=1, max_length=64)
     input_payload: dict[str, Any]
     provider_config_id: uuid.UUID | None = None
+    execution_mode: ExecutionMode = "execute"
+
+    @field_validator("input_payload")
+    @classmethod
+    def check_payload_size(cls, value: dict[str, Any]) -> dict[str, Any]:
+        encoded = json.dumps(value, ensure_ascii=False).encode("utf-8")
+        if len(encoded) > MAX_INPUT_PAYLOAD_BYTES:
+            raise ValueError(
+                f"input_payload exceeds maximum size of {MAX_INPUT_PAYLOAD_BYTES} bytes"
+            )
+        return value
 
 
 class HumanDecisionCreate(BaseModel):

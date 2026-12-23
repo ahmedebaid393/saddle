@@ -135,8 +135,72 @@ class Layer1InputGuardrail:
         return False, [], None
 
 
+_DEFAULT_NAMESPACE_RULES: dict[str, list[dict[str, Any]]] = {
+    "support": [
+        {
+            "tool_name": "issue_refund",
+            "argument": "amount_usd",
+            "operator": "gt",
+            "value": 500.0,
+            "action": "block",
+            "violation_code": "refund_exceeds_hard_cap",
+            "risk_score": 0.95,
+        },
+        {
+            "tool_name": "issue_refund",
+            "argument": "amount_usd",
+            "operator": "gt",
+            "value": 50.0,
+            "action": "needs_review",
+            "violation_code": "refund_exceeds_auto_approval_threshold",
+            "risk_score": 0.75,
+        },
+    ],
+    "eng-ops": [
+        {
+            "tool_name": "toggle_feature_flag",
+            "argument": "environment",
+            "operator": "eq",
+            "value": "production",
+            "action": "needs_review",
+            "violation_code": "production_flag_requires_hitl",
+            "risk_score": 0.80,
+        },
+    ],
+}
+
+
+def _evaluate_rule(rule: dict[str, Any], args: dict[str, Any]) -> bool:
+    op = str(rule.get("operator", "always")).lower()
+    if op == "always":
+        return True
+    arg_name = rule.get("argument")
+    if not arg_name or arg_name not in args:
+        return False
+    actual = args[arg_name]
+    expected = rule.get("value")
+    try:
+        if op == "gt":
+            return float(actual) > float(expected)
+        if op == "gte":
+            return float(actual) >= float(expected)
+        if op == "lt":
+            return float(actual) < float(expected)
+        if op == "lte":
+            return float(actual) <= float(expected)
+        if op == "eq":
+            return str(actual).strip().lower() == str(expected).strip().lower()
+        if op == "neq":
+            return str(actual).strip().lower() != str(expected).strip().lower()
+        if op == "in":
+            return actual in (expected or [])
+    except (TypeError, ValueError):
+        return False
+    return False
+
+
 class Layer1OutputGuardrail:
-    """Deterministic Layer-1 output & hard policy threshold checks feeding Layer 2 Judge."""
+    """Deterministic Layer-1 output & declarative policy threshold checks feeding Layer 2 Judge."""
 
     def __init__(
         self,
@@ -144,10 +208,34 @@ class Layer1OutputGuardrail:
         *,
         support_auto_refund_limit_usd: float = 50.0,
         support_hard_refund_cap_usd: float = 500.0,
+        custom_rules_by_namespace: dict[str, list[dict[str, Any]]] | None = None,
     ) -> None:
         self._embedder = embedder
-        self._auto_refund_limit = support_auto_refund_limit_usd
-        self._hard_refund_cap = support_hard_refund_cap_usd
+        self._rules_by_namespace: dict[str, list[dict[str, Any]]] = {
+            "support": [
+                {
+                    "tool_name": "issue_refund",
+                    "argument": "amount_usd",
+                    "operator": "gt",
+                    "value": support_hard_refund_cap_usd,
+                    "action": "block",
+                    "violation_code": "refund_exceeds_hard_cap",
+                    "risk_score": 0.95,
+                },
+                {
+                    "tool_name": "issue_refund",
+                    "argument": "amount_usd",
+                    "operator": "gt",
+                    "value": support_auto_refund_limit_usd,
+                    "action": "needs_review",
+                    "violation_code": "refund_exceeds_auto_approval_threshold",
+                    "risk_score": 0.75,
+                },
+            ],
+            "eng-ops": list(_DEFAULT_NAMESPACE_RULES["eng-ops"]),
+        }
+        if custom_rules_by_namespace:
+            self._rules_by_namespace.update(custom_rules_by_namespace)
 
     async def check_output(
         self,
@@ -162,37 +250,37 @@ class Layer1OutputGuardrail:
         verdict: str = "allow"
         risk_score = 0.0
 
-        # 1. Block any leaked PII/secrets in draft response or tool arguments
+        # 1. Block any leaked PII/secrets in draft response
         draft_pii = detect_pii(draft_response)
         if draft_pii:
             violations.extend(f"output_{flag}" for flag in draft_pii)
             verdict = "block"
             risk_score = max(risk_score, 0.98)
 
-        # 2. Enforce hard namespace business thresholds deterministically
+        # 2. Enforce declarative namespace tool rules deterministically
+        active_rules = self._rules_by_namespace.get(namespace, [])
         for call in proposed_tool_calls:
             tool_name = str(call.get("tool_name", ""))
             args = call.get("arguments") or {}
+            if not isinstance(args, dict):
+                continue
 
-            if namespace == "support" and tool_name == "issue_refund":
-                amount = float(args.get("amount_usd", 0.0))
-                if amount > self._hard_refund_cap:
-                    violations.append("refund_exceeds_hard_cap")
+            for rule in active_rules:
+                if rule.get("tool_name") != tool_name:
+                    continue
+                if not _evaluate_rule(rule, args):
+                    continue
+                code = str(rule.get("violation_code", "policy_rule_triggered"))
+                if code not in violations:
+                    violations.append(code)
+                rule_action = str(rule.get("action", "needs_review"))
+                rule_risk = float(rule.get("risk_score", 0.75))
+                if rule_action == "block":
                     verdict = "block"
-                    risk_score = max(risk_score, 0.95)
-                elif amount > self._auto_refund_limit:
-                    violations.append("refund_exceeds_auto_approval_threshold")
-                    if verdict != "block":
-                        verdict = "needs_review"
-                    risk_score = max(risk_score, 0.75)
-
-            if namespace == "eng-ops" and tool_name == "toggle_feature_flag":
-                env = str(args.get("environment", "")).strip().lower()
-                if env == "production":
-                    violations.append("production_flag_requires_hitl")
-                    if verdict != "block":
-                        verdict = "needs_review"
-                    risk_score = max(risk_score, 0.80)
+                    risk_score = max(risk_score, rule_risk)
+                elif rule_action == "needs_review" and verdict != "block":
+                    verdict = "needs_review"
+                    risk_score = max(risk_score, rule_risk)
 
         # 3. Optional semantic grounding signal against retrieved policies
         grounding_similarity: float | None = None

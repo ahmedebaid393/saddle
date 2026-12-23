@@ -200,3 +200,37 @@ class PolicyChunk(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
+
+
+class PolicyProfile(Base):
+    __tablename__ = "policy_profiles"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "namespace", name="uq_policy_profiles_tenant_namespace"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[str] = mapped_column(
+        String(64), default="default", server_default="default", nullable=False, index=True
+    )
+    namespace: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    description: Mapped[str] = mapped_column(Text, default="", server_default="", nullable=False)
+    max_revisions: Mapped[int] = mapped_column(
+        Integer, default=3, server_default="3", nullable=False
+    )
+    risk_review_threshold: Mapped[float] = mapped_column(
+        Float, default=0.5, server_default="0.5", nullable=False
+    )
+    grounding_min_score: Mapped[float] = mapped_column(
+        Float, default=0.6, server_default="0.6", nullable=False
+    )
+    rules: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False, default=list)
+    rate_limit_rpm: Mapped[int] = mapped_column(
+        Integer, default=60, server_default="60", nullable=False
+    )
+    monthly_budget_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )

@@ -11,7 +11,7 @@ PolicyResolveAction = Literal["replace", "ignore", "keep_both"]
 class PolicyIngestRequest(BaseModel):
     namespace: str = Field(min_length=1, max_length=64)
     title: str = Field(min_length=1, max_length=200)
-    content: str = Field(min_length=1)
+    content: str = Field(min_length=1, max_length=200_000)
     metadata: dict[str, Any] = Field(default_factory=dict)
     provider_config_id: uuid.UUID | None = None
 
