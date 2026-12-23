@@ -25,6 +25,7 @@ from saddle.llm import (
 )
 from saddle.llm.metrics import TrackedProvider
 from saddle.llm.resolver import ProviderConfigStore
+from saddle.tools import create_default_tool_registry
 from saddle.worker.events import RunEventPublisher
 
 
@@ -95,7 +96,12 @@ class LangGraphRunExecutor:
         self._policy_retriever = policy_retriever
         self._input_guardrail = input_guardrail
         self._output_guardrail = output_guardrail
-        self._tool_executor = tool_executor
+        github_token = (
+            settings.github_token.get_secret_value() if settings.github_token is not None else None
+        )
+        self._tool_executor = tool_executor or create_default_tool_registry(
+            github_token=github_token
+        )
         self._alert_notifier = alert_notifier
 
     async def _resolve_models(

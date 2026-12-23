@@ -1,0 +1,107 @@
+from collections.abc import Awaitable, Callable
+from dataclasses import asdict, dataclass
+from typing import Any, Literal
+
+type ToolHandler = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
+
+
+@dataclass(frozen=True, slots=True)
+class ToolDefinition:
+    name: str
+    namespace: str
+    description: str
+    risk_level: Literal["low", "medium", "high"]
+    parameters_schema: dict[str, Any]
+    handler: ToolHandler
+
+    def to_descriptor(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "namespace": self.namespace,
+            "description": self.description,
+            "risk_level": self.risk_level,
+            "parameters": self.parameters_schema,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ToolExecutionRecord:
+    tool_name: str
+    arguments: dict[str, Any]
+    success: bool
+    result: dict[str, Any] | None = None
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+class ToolRegistry:
+    """Namespace-scoped tool registry enforcing strict tenant/domain isolation."""
+
+    def __init__(self) -> None:
+        self._tools: dict[tuple[str, str], ToolDefinition] = {}
+
+    def register(self, tool: ToolDefinition) -> None:
+        self._tools[(tool.namespace, tool.name)] = tool
+
+    def get(self, namespace: str, tool_name: str) -> ToolDefinition | None:
+        return self._tools.get((namespace, tool_name))
+
+    def describe_tools(self, namespace: str) -> list[dict[str, Any]]:
+        return [
+            tool.to_descriptor() for (ns, _name), tool in self._tools.items() if ns == namespace
+        ]
+
+    async def execute_tools(
+        self,
+        namespace: str,
+        tool_calls: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        records: list[dict[str, Any]] = []
+        for call in tool_calls:
+            tool_name = str(call.get("tool_name", ""))
+            arguments = call.get("arguments") or {}
+            if not isinstance(arguments, dict):
+                records.append(
+                    ToolExecutionRecord(
+                        tool_name=tool_name,
+                        arguments={},
+                        success=False,
+                        error="Tool arguments must be a JSON object",
+                    ).to_dict()
+                )
+                continue
+
+            tool = self.get(namespace, tool_name)
+            if tool is None:
+                records.append(
+                    ToolExecutionRecord(
+                        tool_name=tool_name,
+                        arguments=arguments,
+                        success=False,
+                        error=f"Tool '{tool_name}' is not permitted in namespace '{namespace}'",
+                    ).to_dict()
+                )
+                continue
+
+            try:
+                output = await tool.handler(arguments)
+                records.append(
+                    ToolExecutionRecord(
+                        tool_name=tool_name,
+                        arguments=arguments,
+                        success=True,
+                        result=output,
+                    ).to_dict()
+                )
+            except Exception as exc:
+                records.append(
+                    ToolExecutionRecord(
+                        tool_name=tool_name,
+                        arguments=arguments,
+                        success=False,
+                        error=str(exc),
+                    ).to_dict()
+                )
+        return records

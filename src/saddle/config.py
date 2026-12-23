@@ -27,6 +27,7 @@ class Settings(BaseSettings):
     gemini_api_key: SecretStr | None = None
     openai_api_key: SecretStr | None = None
     anthropic_api_key: SecretStr | None = None
+    github_token: SecretStr | None = None
 
 
 @lru_cache
