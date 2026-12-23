@@ -10,6 +10,7 @@ from saddle.config import get_settings
 from saddle.db.session import async_session_factory
 from saddle.graph.checkpointer import postgres_checkpointer
 from saddle.guardrails import Layer1InputGuardrail, Layer1OutputGuardrail
+from saddle.logging import configure_logging
 from saddle.rag import PgVectorPolicyRetriever, get_default_embedder
 from saddle.repositories.policies import PolicyRepository
 from saddle.repositories.providers import ProviderRepository
@@ -22,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 async def startup(ctx: dict[str, Any]) -> None:
     settings = get_settings()
+    configure_logging(settings.log_level)
     exit_stack = AsyncExitStack()
     checkpointer = await exit_stack.enter_async_context(
         postgres_checkpointer(settings.database_url)

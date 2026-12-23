@@ -1,3 +1,4 @@
+import logging
 import uuid
 from typing import Any, Literal, Protocol
 
@@ -27,8 +28,11 @@ from saddle.llm import (
 )
 from saddle.llm.metrics import TrackedProvider
 from saddle.llm.resolver import ProviderConfigStore
+from saddle.logging import bind_run_id
 from saddle.tools import create_default_tool_registry
 from saddle.worker.events import RunEventPublisher
+
+logger = logging.getLogger(__name__)
 
 
 class RunStore(Protocol):
@@ -228,58 +232,63 @@ class LangGraphRunExecutor:
         return updated
 
     async def execute(self, run_id: uuid.UUID) -> GovernanceRun:
-        run = await self._run_store.get_by_id(run_id)
-        if run is None:
-            raise ValueError(f"Governance run {run_id} not found")
+        with bind_run_id(str(run_id)):
+            run = await self._run_store.get_by_id(run_id)
+            if run is None:
+                raise ValueError(f"Governance run {run_id} not found")
 
-        await self._run_store.update_run(run_id, status="running")
-        await self._publisher.emit(
-            run_id,
-            event_type="run.started",
-            node_name="worker",
-            payload={"namespace": run.namespace},
-        )
-
-        try:
-            draft_model, judge_model, provider_label, model_name = await self._resolve_models(run)
-            graph = self._build_graph(
-                draft_model=draft_model,
-                judge_model=judge_model,
-                provider_label=provider_label,
-                model_name=model_name,
-            )
-
-            config = {"configurable": {"thread_id": str(run_id)}}
-            existing_snapshot = (
-                await graph.aget_state(config) if self._checkpointer is not None else None
-            )
-            graph_input: GovernanceState | None
-            if existing_snapshot is not None and existing_snapshot.next:
-                # Crash recovery: resume from last completed checkpoint node.
-                graph_input = None
-            else:
-                graph_input = GovernanceState(
-                    run_id=str(run_id),
-                    namespace=run.namespace,
-                    input_payload=run.input_payload,
-                    revision_count=run.revision_count,
-                )
-
-            result_state: dict[str, Any] = await graph.ainvoke(graph_input, config=config)
-            return await self._persist_graph_outcome(run_id, run.namespace, result_state)
-        except Exception as exc:
-            await self._run_store.update_run(
-                run_id,
-                status="failed",
-                final_output={"error": str(exc)},
-            )
+            logger.info("Executing governance run in namespace=%s", run.namespace)
+            await self._run_store.update_run(run_id, status="running")
             await self._publisher.emit(
                 run_id,
-                event_type="run.failed",
+                event_type="run.started",
                 node_name="worker",
-                payload={"error": str(exc)},
+                payload={"namespace": run.namespace},
             )
-            raise
+
+            try:
+                draft_model, judge_model, provider_label, model_name = await self._resolve_models(
+                    run
+                )
+                graph = self._build_graph(
+                    draft_model=draft_model,
+                    judge_model=judge_model,
+                    provider_label=provider_label,
+                    model_name=model_name,
+                )
+
+                config = {"configurable": {"thread_id": str(run_id)}}
+                existing_snapshot = (
+                    await graph.aget_state(config) if self._checkpointer is not None else None
+                )
+                graph_input: GovernanceState | None
+                if existing_snapshot is not None and existing_snapshot.next:
+                    logger.info("Resuming run from checkpoint next=%s", existing_snapshot.next)
+                    graph_input = None
+                else:
+                    graph_input = GovernanceState(
+                        run_id=str(run_id),
+                        namespace=run.namespace,
+                        input_payload=run.input_payload,
+                        revision_count=run.revision_count,
+                    )
+
+                result_state: dict[str, Any] = await graph.ainvoke(graph_input, config=config)
+                return await self._persist_graph_outcome(run_id, run.namespace, result_state)
+            except Exception as exc:
+                logger.exception("Governance run failed: %s", exc)
+                await self._run_store.update_run(
+                    run_id,
+                    status="failed",
+                    final_output={"error": str(exc)},
+                )
+                await self._publisher.emit(
+                    run_id,
+                    event_type="run.failed",
+                    node_name="worker",
+                    payload={"error": str(exc)},
+                )
+                raise
 
     async def resume(
         self,
@@ -289,45 +298,50 @@ class LangGraphRunExecutor:
         reviewer: str,
         feedback: str | None = None,
     ) -> GovernanceRun:
-        run = await self._run_store.get_by_id(run_id)
-        if run is None:
-            raise ValueError(f"Governance run {run_id} not found")
+        with bind_run_id(str(run_id)):
+            run = await self._run_store.get_by_id(run_id)
+            if run is None:
+                raise ValueError(f"Governance run {run_id} not found")
 
-        await self._run_store.update_run(run_id, status="running")
-        await self._publisher.emit(
-            run_id,
-            event_type="run.resumed",
-            node_name="worker",
-            payload={"action": action, "reviewer": reviewer},
-        )
-
-        try:
-            draft_model, judge_model, provider_label, model_name = await self._resolve_models(run)
-            graph = self._build_graph(
-                draft_model=draft_model,
-                judge_model=judge_model,
-                provider_label=provider_label,
-                model_name=model_name,
-            )
-            config = {"configurable": {"thread_id": str(run_id)}}
-            resume_cmd = Command(
-                resume={"action": action, "reviewer": reviewer, "feedback": feedback}
-            )
-            result_state: dict[str, Any] = await graph.ainvoke(resume_cmd, config=config)
-            return await self._persist_graph_outcome(run_id, run.namespace, result_state)
-        except Exception as exc:
-            await self._run_store.update_run(
-                run_id,
-                status="failed",
-                final_output={"error": str(exc)},
-            )
+            logger.info("Resuming governance run with action=%s reviewer=%s", action, reviewer)
+            await self._run_store.update_run(run_id, status="running")
             await self._publisher.emit(
                 run_id,
-                event_type="run.failed",
+                event_type="run.resumed",
                 node_name="worker",
-                payload={"error": str(exc)},
+                payload={"action": action, "reviewer": reviewer},
             )
-            raise
+
+            try:
+                draft_model, judge_model, provider_label, model_name = await self._resolve_models(
+                    run
+                )
+                graph = self._build_graph(
+                    draft_model=draft_model,
+                    judge_model=judge_model,
+                    provider_label=provider_label,
+                    model_name=model_name,
+                )
+                config = {"configurable": {"thread_id": str(run_id)}}
+                resume_cmd = Command(
+                    resume={"action": action, "reviewer": reviewer, "feedback": feedback}
+                )
+                result_state: dict[str, Any] = await graph.ainvoke(resume_cmd, config=config)
+                return await self._persist_graph_outcome(run_id, run.namespace, result_state)
+            except Exception as exc:
+                logger.exception("Governance run resume failed: %s", exc)
+                await self._run_store.update_run(
+                    run_id,
+                    status="failed",
+                    final_output={"error": str(exc)},
+                )
+                await self._publisher.emit(
+                    run_id,
+                    event_type="run.failed",
+                    node_name="worker",
+                    payload={"error": str(exc)},
+                )
+                raise
 
 
 # Backwards-compatible alias for earlier references

@@ -6,6 +6,7 @@ from fastapi import FastAPI
 from saddle.api.exception_handlers import register_exception_handlers
 from saddle.api.router import api_router
 from saddle.config import get_settings
+from saddle.logging import configure_logging
 from saddle.worker.queue import ArqJobQueue
 
 
@@ -22,6 +23,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 def create_app() -> FastAPI:
     settings = get_settings()
+    configure_logging(settings.log_level)
     app = FastAPI(title=settings.app_name, debug=settings.debug, lifespan=lifespan)
 
     register_exception_handlers(app)
