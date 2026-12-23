@@ -311,9 +311,9 @@ class LangGraphRunExecutor:
             if run is None:
                 raise ValueError(f"Governance run {run_id} not found")
 
-            # Idempotent duplicate-delivery guard: never re-run already finalized runs.
-            if run.status in ("completed", "blocked"):
-                logger.info("Skipping duplicate execution for finalized run status=%s", run.status)
+            # Idempotent duplicate-delivery guard: never re-run finalized or already-paused runs.
+            if run.status in ("completed", "blocked", "waiting_approval"):
+                logger.info("Skipping duplicate execution for run status=%s", run.status)
                 return run
 
             logger.info("Executing governance run in namespace=%s", run.namespace)
@@ -393,6 +393,11 @@ class LangGraphRunExecutor:
             run = await self._run_store.get_by_id(run_id)
             if run is None:
                 raise ValueError(f"Governance run {run_id} not found")
+
+            # Idempotent duplicate-delivery guard for resume jobs.
+            if run.status in ("completed", "blocked"):
+                logger.info("Skipping duplicate resume for finalized run status=%s", run.status)
+                return run
 
             logger.info("Resuming governance run with action=%s reviewer=%s", action, reviewer)
             try:

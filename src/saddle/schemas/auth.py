@@ -8,7 +8,12 @@ RoleType = Literal["admin", "reviewer", "runner"]
 
 
 class ApiKeyCreate(BaseModel):
-    tenant_id: str = Field(default="default", min_length=1, max_length=64)
+    tenant_id: str = Field(
+        default="default",
+        min_length=1,
+        max_length=64,
+        pattern=r"^[A-Za-z0-9]+([._-][A-Za-z0-9]+)*$",
+    )
     name: str = Field(min_length=1, max_length=120)
     role: RoleType = "runner"
 

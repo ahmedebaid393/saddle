@@ -11,7 +11,9 @@ MAX_INPUT_PAYLOAD_BYTES = 65_536
 
 
 class RunCreate(BaseModel):
-    namespace: str = Field(min_length=1, max_length=64)
+    namespace: str = Field(
+        min_length=1, max_length=64, pattern=r"^[A-Za-z0-9]+([._-][A-Za-z0-9]+)*$"
+    )
     input_payload: dict[str, Any]
     provider_config_id: uuid.UUID | None = None
     execution_mode: ExecutionMode = "execute"

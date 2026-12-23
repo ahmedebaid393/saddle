@@ -8,7 +8,9 @@ ToolRiskLevel = Literal["low", "medium", "high"]
 
 
 class ToolConnectorCreate(BaseModel):
-    namespace: str = Field(min_length=1, max_length=64)
+    namespace: str = Field(
+        min_length=1, max_length=64, pattern=r"^[A-Za-z0-9]+([._-][A-Za-z0-9]+)*$"
+    )
     name: str = Field(min_length=1, max_length=120)
     description: str = Field(default="", max_length=2000)
     endpoint_url: str = Field(min_length=1, max_length=512)

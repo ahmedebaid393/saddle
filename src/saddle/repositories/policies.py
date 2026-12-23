@@ -109,8 +109,12 @@ class PolicyRepository:
         *,
         new_status: str,
         supersede_ids: list[uuid.UUID] | None = None,
+        tenant_id: str | None = None,
     ) -> PolicyDocument:
-        doc = await self.get_by_id(policy_id)
+        stmt = select(PolicyDocument).where(PolicyDocument.id == policy_id).with_for_update()
+        if tenant_id is not None:
+            stmt = stmt.where(PolicyDocument.tenant_id == tenant_id)
+        doc = await self._db.scalar(stmt)
         if doc is None:
             raise NotFoundError(f"Policy document {policy_id} not found")
 

@@ -9,7 +9,9 @@ PolicyResolveAction = Literal["replace", "ignore", "keep_both"]
 
 
 class PolicyIngestRequest(BaseModel):
-    namespace: str = Field(min_length=1, max_length=64)
+    namespace: str = Field(
+        min_length=1, max_length=64, pattern=r"^[A-Za-z0-9]+([._-][A-Za-z0-9]+)*$"
+    )
     title: str = Field(min_length=1, max_length=200)
     content: str = Field(min_length=1, max_length=200_000)
     metadata: dict[str, Any] = Field(default_factory=dict)

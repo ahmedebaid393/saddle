@@ -1,5 +1,6 @@
 import hmac
 import logging
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Annotated
@@ -15,6 +16,16 @@ from saddle.schemas.auth import RoleType
 from saddle.services.auth import hash_api_key
 
 logger = logging.getLogger(__name__)
+_TENANT_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def _normalize_tenant_header(x_tenant_id: str | None) -> str:
+    if not x_tenant_id or not x_tenant_id.strip():
+        return "default"
+    candidate = x_tenant_id.strip()
+    if not _TENANT_SLUG_RE.match(candidate) or ".." in candidate:
+        raise UnauthorizedError("Invalid X-Tenant-ID header format")
+    return candidate
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,7 +58,7 @@ async def get_auth_context(
             raise UnauthorizedError(
                 f"Unauthenticated access is forbidden when ENVIRONMENT='{settings.environment}'"
             )
-        tenant = x_tenant_id.strip() if x_tenant_id and x_tenant_id.strip() else "default"
+        tenant = _normalize_tenant_header(x_tenant_id)
         return AuthContext(
             tenant_id=tenant,
             principal="local-admin",
@@ -71,7 +82,7 @@ async def get_auth_context(
                     "One-time bootstrap key is disabled after an admin API key exists; "
                     "use your issued admin API key"
                 )
-            tenant = x_tenant_id.strip() if x_tenant_id and x_tenant_id.strip() else "default"
+            tenant = _normalize_tenant_header(x_tenant_id)
             logger.warning(
                 "ADMIN_BOOTSTRAP_KEY used (mode=%s, tenant_id=%s)",
                 settings.admin_bootstrap_mode,

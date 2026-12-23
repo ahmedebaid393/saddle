@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import re
 from datetime import UTC, datetime
 from typing import Any
 
@@ -10,6 +11,16 @@ import boto3
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
+
+_SAFE_SEGMENT_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _safe_key_segment(raw: Any, fallback: str) -> str:
+    """Sanitize untrusted identifiers so S3 keys cannot escape `audit-alerts/`."""
+    cleaned = _SAFE_SEGMENT_RE.sub("_", str(raw or "")).strip("._-")
+    if not cleaned or ".." in cleaned:
+        return fallback
+    return cleaned[:128]
 
 
 def _create_s3_client() -> Any:
@@ -42,9 +53,10 @@ def handler(event: dict[str, Any], _context: Any, *, s3_client: Any = None) -> d
         message_id = str(record.get("messageId", "unknown"))
         try:
             alert = _unwrap_alert_payload(record["body"])
-            namespace = str(alert.get("namespace", "unknown"))
-            run_id = str(alert.get("run_id", message_id))
-            key = f"audit-alerts/{namespace}/{run_id}/{message_id}.json"
+            namespace = _safe_key_segment(alert.get("namespace"), "unknown")
+            run_id = _safe_key_segment(alert.get("run_id"), _safe_key_segment(message_id, "run"))
+            safe_msg_id = _safe_key_segment(message_id, "msg")
+            key = f"audit-alerts/{namespace}/{run_id}/{safe_msg_id}.json"
 
             snapshot = {
                 "archived_at": datetime.now(UTC).isoformat(),

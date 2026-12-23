@@ -1,4 +1,5 @@
 import ipaddress
+import socket
 from typing import Any
 from urllib.parse import urlparse
 
@@ -15,6 +16,19 @@ _BLOCKED_HOSTS: frozenset[str] = frozenset(
         "fd00:ec2::254",
     }
 )
+
+
+def _is_non_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_multicast
+        or ip.is_unspecified
+    )
 
 
 def _build_fernet(key_spec: str) -> Fernet | MultiFernet:
@@ -44,8 +58,13 @@ def mask_secret(secret: str | None) -> str | None:
     return f"{secret[:4]}...{secret[-4:]}"
 
 
-def validate_outbound_url(url: str, *, allow_private: bool = False) -> str:
-    """Validate an outbound HTTP(S) URL against SSRF targets (cloud IMDS, private IPs)."""
+def validate_outbound_url(
+    url: str,
+    *,
+    allow_private: bool = False,
+    resolve_dns: bool = False,
+) -> str:
+    """Validate an outbound HTTP(S) URL against SSRF targets (cloud IMDS, private/mapped IPs)."""
     cleaned = url.strip()
     parsed = urlparse(cleaned)
     allowed_schemes = ("http", "https") if allow_private else ("https",)
@@ -53,6 +72,9 @@ def validate_outbound_url(url: str, *, allow_private: bool = False) -> str:
         raise ConfigurationError(
             f"URL scheme '{parsed.scheme}' not allowed; expected {' or '.join(allowed_schemes)}"
         )
+
+    if parsed.username is not None or parsed.password is not None:
+        raise ConfigurationError("Outbound URL must not contain embedded userinfo credentials")
 
     host = (parsed.hostname or "").strip().lower()
     if not host:
@@ -68,10 +90,23 @@ def validate_outbound_url(url: str, *, allow_private: bool = False) -> str:
             ip = ipaddress.ip_address(host)
         except ValueError:
             ip = None
-        if ip is not None and (
-            ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast
-        ):
-            raise ConfigurationError(f"Non-public IP address '{host}' is blocked (SSRF protection)")
+        if ip is not None:
+            if _is_non_public_ip(ip):
+                raise ConfigurationError(
+                    f"Non-public IP address '{host}' is blocked (SSRF protection)"
+                )
+        elif resolve_dns:
+            try:
+                infos = socket.getaddrinfo(host, parsed.port or 443, type=socket.SOCK_STREAM)
+            except socket.gaierror as exc:
+                raise ConfigurationError(f"Could not resolve outbound host '{host}'") from exc
+            for info in infos:
+                resolved_ip = ipaddress.ip_address(info[4][0])
+                if _is_non_public_ip(resolved_ip):
+                    raise ConfigurationError(
+                        f"Outbound host '{host}' resolved to non-public IP '{resolved_ip}' "
+                        "(SSRF protection)"
+                    )
 
     return cleaned
 

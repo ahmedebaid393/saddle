@@ -19,7 +19,9 @@ class PolicyRuleSpec(BaseModel):
 
 
 class PolicyProfileUpsert(BaseModel):
-    namespace: str = Field(min_length=1, max_length=64)
+    namespace: str = Field(
+        min_length=1, max_length=64, pattern=r"^[A-Za-z0-9]+([._-][A-Za-z0-9]+)*$"
+    )
     description: str = Field(default="", max_length=2000)
     max_revisions: int = Field(default=3, ge=0, le=20)
     risk_review_threshold: float = Field(default=0.5, ge=0.0, le=1.0)

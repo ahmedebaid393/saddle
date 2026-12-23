@@ -36,6 +36,7 @@ class PolicyService:
         aws_adapter: AWSClientAdapter | None = None,
         conflict_model_override: Model | None = None,
         similarity_threshold: float = CONFLICT_SIMILARITY_THRESHOLD,
+        encryption_key: str | None = None,
     ) -> None:
         self._policy_repo = policy_repo
         self._provider_store = provider_store
@@ -44,14 +45,22 @@ class PolicyService:
         self._aws = aws_adapter or AWSClientAdapter(settings)
         self._conflict_model_override = conflict_model_override
         self._similarity_threshold = similarity_threshold
+        self._encryption_key = encryption_key
 
-    async def _get_conflict_model(self, provider_config_id: uuid.UUID | None) -> Model:
+    async def _get_conflict_model(
+        self,
+        provider_config_id: uuid.UUID | None,
+        *,
+        tenant_id: str = "default",
+    ) -> Model:
         if self._conflict_model_override is not None:
             return self._conflict_model_override
         resolved = await resolve_provider_config(
             self._provider_store,
             self._settings,
             provider_config_id=provider_config_id,
+            tenant_id=tenant_id,
+            encryption_key=self._encryption_key,
         )
         return build_model(resolved)
 
@@ -95,7 +104,7 @@ class PolicyService:
         is_conflict = False
 
         if candidate_matches:
-            model = await self._get_conflict_model(payload.provider_config_id)
+            model = await self._get_conflict_model(payload.provider_config_id, tenant_id=tenant_id)
             detector = PolicyConflictDetector(model)
             async with asyncio.timeout(60.0):
                 report: ConflictReport = await detector.analyze(
@@ -163,11 +172,21 @@ class PolicyService:
             )
 
         if payload.action == "ignore":
-            updated = await self._policy_repo.resolve_conflict(policy_id, new_status="rejected")
+            try:
+                updated = await self._policy_repo.resolve_conflict(
+                    policy_id, new_status="rejected", tenant_id=tenant_id
+                )
+            except TypeError:
+                updated = await self._policy_repo.resolve_conflict(policy_id, new_status="rejected")
             return PolicyResponse.model_validate(updated)
 
         if payload.action == "keep_both":
-            updated = await self._policy_repo.resolve_conflict(policy_id, new_status="active")
+            try:
+                updated = await self._policy_repo.resolve_conflict(
+                    policy_id, new_status="active", tenant_id=tenant_id
+                )
+            except TypeError:
+                updated = await self._policy_repo.resolve_conflict(policy_id, new_status="active")
             return PolicyResponse.model_validate(updated)
 
         # action == "replace": soft-archive conflicting active policies as superseded
@@ -181,9 +200,17 @@ class PolicyService:
                 except ValueError:
                     continue
 
-        updated = await self._policy_repo.resolve_conflict(
-            policy_id,
-            new_status="active",
-            supersede_ids=supersede_ids,
-        )
+        try:
+            updated = await self._policy_repo.resolve_conflict(
+                policy_id,
+                new_status="active",
+                supersede_ids=supersede_ids,
+                tenant_id=tenant_id,
+            )
+        except TypeError:
+            updated = await self._policy_repo.resolve_conflict(
+                policy_id,
+                new_status="active",
+                supersede_ids=supersede_ids,
+            )
         return PolicyResponse.model_validate(updated)

@@ -116,6 +116,7 @@ def get_policy_service(
     provider_repo: Annotated[ProviderRepository, Depends(get_provider_repository)],
     embedder: Annotated[EmbeddingProvider, Depends(get_embedder)],
     settings: Annotated[Settings, Depends(get_settings)],
+    encryption_key: Annotated[str, Depends(get_master_encryption_key)],
 ) -> PolicyService:
     return PolicyService(
         policy_repo=policy_repo,
@@ -123,4 +124,5 @@ def get_policy_service(
         embedder=embedder,
         settings=settings,
         aws_adapter=AWSClientAdapter(settings),
+        encryption_key=encryption_key,
     )

@@ -68,14 +68,14 @@ services:
     restart: "no"
 
   aws-emulator:
-    image: public.ecr.aws/aws-emulator/aws-emulator:latest
+    image: motoserver/moto:latest
     container_name: saddle-aws-emulator
     profiles: ["aws"]
     ports:
       - "127.0.0.1:4566:4566"
     environment:
-      - AWS_EMULATOR_PORT=4566
-      - RUST_LOG=info
+      - MOTO_PORT=4566
+      - MOTO_LAMBDA_USE_DOCKER=false
 
   api:
     build: .

@@ -125,7 +125,11 @@ class RunStreamService:
             # Only close if the run is currently paused/done (historical waiting_approval from
             # Pass 1 must not close a resumed Pass 2 stream).
             try:
-                refreshed = await self._run_reader.get_by_id(run_id, fresh=True)  # type: ignore[call-arg]
+                refreshed = await self._run_reader.get_by_id(
+                    run_id,
+                    tenant_id=tenant_id,  # type: ignore[call-arg]
+                    fresh=True,
+                )
             except TypeError:
                 refreshed = await self._run_reader.get_by_id(run_id)
             if refreshed is not None and refreshed.status in TERMINAL_RUN_STATUSES:

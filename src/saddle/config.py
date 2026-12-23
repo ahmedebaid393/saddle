@@ -1,7 +1,7 @@
 from functools import lru_cache
 from typing import Literal, Self
 
-from pydantic import SecretStr, model_validator
+from pydantic import SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from saddle.schemas.providers import ProviderType
@@ -49,6 +49,13 @@ class Settings(BaseSettings):
     aws_sns_topic_arn: str | None = None
     aws_encryption_secret_name: str | None = None
     otel_exporter_otlp_endpoint: str | None = None
+
+    @field_validator("admin_bootstrap_key", mode="before")
+    @classmethod
+    def _empty_bootstrap_key_to_none(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     @model_validator(mode="after")
     def validate_security_posture(self) -> Self:

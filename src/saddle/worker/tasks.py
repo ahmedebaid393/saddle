@@ -140,6 +140,7 @@ async def _build_executor_for_run(
                 parameters_schema=conn.parameters_schema,
                 signing_secret=secret,
                 timeout_seconds=conn.timeout_seconds,
+                allow_private=(settings.environment == "local"),
             )
         )
 
