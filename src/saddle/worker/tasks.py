@@ -78,10 +78,58 @@ async def execute_governance_run(ctx: dict[str, Any], run_id: str) -> dict[str, 
         return {"run_id": str(updated.id), "status": updated.status, "verdict": updated.verdict}
 
 
+async def resume_governance_run(
+    ctx: dict[str, Any],
+    run_id: str,
+    decision_id: str,
+) -> dict[str, Any]:
+    parsed_run_id = uuid.UUID(run_id)
+    parsed_decision_id = uuid.UUID(decision_id)
+    settings = ctx["settings"]
+    session_factory = ctx["session_factory"]
+    redis_client: Redis | None = ctx.get("redis_pubsub")
+    checkpointer = ctx.get("checkpointer")
+    bus = RedisEventBus(redis_client) if redis_client is not None else None
+
+    async with session_factory() as session:
+        run_repo = RunRepository(session)
+        provider_repo = ProviderRepository(session)
+        decision = await run_repo.get_decision(parsed_decision_id)
+        if decision is None:
+            raise ValueError(f"HumanDecision {parsed_decision_id} not found")
+
+        publisher = RunEventPublisher(store=run_repo, bus=bus)
+        executor_factory = ctx.get("executor_factory")
+        if executor_factory is not None:
+            executor = executor_factory(
+                run_repo=run_repo,
+                provider_repo=provider_repo,
+                publisher=publisher,
+                settings=settings,
+                checkpointer=checkpointer,
+            )
+        else:
+            executor = LangGraphRunExecutor(
+                run_store=run_repo,
+                provider_store=provider_repo,
+                publisher=publisher,
+                settings=settings,
+                checkpointer=checkpointer,
+            )
+
+        updated = await executor.resume(
+            parsed_run_id,
+            action=decision.action,  # type: ignore[arg-type]
+            reviewer=decision.reviewer,
+            feedback=decision.feedback,
+        )
+        return {"run_id": str(updated.id), "status": updated.status, "verdict": updated.verdict}
+
+
 class WorkerSettings:
     """ARQ worker entrypoint: `uv run arq saddle.worker.WorkerSettings`."""
 
-    functions = [execute_governance_run]
+    functions = [execute_governance_run, resume_governance_run]
     on_startup = startup
     on_shutdown = shutdown
     redis_settings = RedisSettings.from_dsn(get_settings().redis_url)

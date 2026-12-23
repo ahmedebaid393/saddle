@@ -2,6 +2,7 @@ import uuid
 from typing import Any, Literal, Protocol
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.types import Command
 from pydantic import BaseModel, Field
 from pydantic_ai.models import Model
 
@@ -134,6 +135,7 @@ class LangGraphRunExecutor:
             provider_label=provider_label,
             model_name=model_name,
             publisher=self._publisher,
+            max_revisions=self._settings.max_revisions,
             policy_retriever=self._policy_retriever,
             input_guardrail=self._input_guardrail,
             output_guardrail=self._output_guardrail,
@@ -145,9 +147,55 @@ class LangGraphRunExecutor:
     async def _persist_graph_outcome(
         self,
         run_id: uuid.UUID,
-        result_state: GovernanceState,
+        namespace: str,
+        result_state: dict[str, Any],
     ) -> GovernanceRun:
         accumulator = _aggregate_metrics(result_state.get("metrics", []))
+        interrupts = result_state.get("__interrupt__")
+
+        if interrupts:
+            first_interrupt = interrupts[0]
+            interrupt_data = getattr(first_interrupt, "value", first_interrupt)
+            if not isinstance(interrupt_data, dict):
+                interrupt_data = {"details": interrupt_data}
+
+            risk_score = interrupt_data.get("risk_score", result_state.get("risk_score"))
+            revision_count = int(
+                interrupt_data.get("revision_count", result_state.get("revision_count", 0))
+            )
+            updated = await self._run_store.update_run(
+                run_id,
+                status="waiting_approval",
+                verdict="needs_review",
+                risk_score=risk_score,
+                revision_count=revision_count,
+                final_output=interrupt_data,
+                token_usage=accumulator.to_token_usage_dict(),
+                estimated_cost_usd=accumulator.estimated_cost_usd,
+                latency_ms=accumulator.latency_ms,
+            )
+            await self._publisher.emit(
+                run_id,
+                event_type="run.waiting_approval",
+                node_name="hitl_gate",
+                payload={
+                    "risk_score": risk_score,
+                    "rationale": interrupt_data.get("rationale", ""),
+                    "proposed_tool_calls": interrupt_data.get("proposed_tool_calls", []),
+                    "revision_count": revision_count,
+                },
+            )
+            if self._alert_notifier is not None:
+                await self._alert_notifier.notify(
+                    run_id=str(run_id),
+                    namespace=namespace,
+                    status="waiting_approval",
+                    verdict="needs_review",
+                    risk_score=risk_score,
+                    summary=str(interrupt_data.get("rationale", "Run requires human approval")),
+                )
+            return updated
+
         final_status = result_state.get("final_status", "completed")
         verdict = result_state.get("verdict")
         risk_score = result_state.get("risk_score")
@@ -216,8 +264,56 @@ class LangGraphRunExecutor:
                     revision_count=run.revision_count,
                 )
 
-            result_state: GovernanceState = await graph.ainvoke(graph_input, config=config)
-            return await self._persist_graph_outcome(run_id, result_state)
+            result_state: dict[str, Any] = await graph.ainvoke(graph_input, config=config)
+            return await self._persist_graph_outcome(run_id, run.namespace, result_state)
+        except Exception as exc:
+            await self._run_store.update_run(
+                run_id,
+                status="failed",
+                final_output={"error": str(exc)},
+            )
+            await self._publisher.emit(
+                run_id,
+                event_type="run.failed",
+                node_name="worker",
+                payload={"error": str(exc)},
+            )
+            raise
+
+    async def resume(
+        self,
+        run_id: uuid.UUID,
+        *,
+        action: Literal["approve", "reject", "revise"],
+        reviewer: str,
+        feedback: str | None = None,
+    ) -> GovernanceRun:
+        run = await self._run_store.get_by_id(run_id)
+        if run is None:
+            raise ValueError(f"Governance run {run_id} not found")
+
+        await self._run_store.update_run(run_id, status="running")
+        await self._publisher.emit(
+            run_id,
+            event_type="run.resumed",
+            node_name="worker",
+            payload={"action": action, "reviewer": reviewer},
+        )
+
+        try:
+            draft_model, judge_model, provider_label, model_name = await self._resolve_models(run)
+            graph = self._build_graph(
+                draft_model=draft_model,
+                judge_model=judge_model,
+                provider_label=provider_label,
+                model_name=model_name,
+            )
+            config = {"configurable": {"thread_id": str(run_id)}}
+            resume_cmd = Command(
+                resume={"action": action, "reviewer": reviewer, "feedback": feedback}
+            )
+            result_state: dict[str, Any] = await graph.ainvoke(resume_cmd, config=config)
+            return await self._persist_graph_outcome(run_id, run.namespace, result_state)
         except Exception as exc:
             await self._run_store.update_run(
                 run_id,

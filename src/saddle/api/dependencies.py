@@ -50,5 +50,11 @@ def get_run_service(
     run_repo: Annotated[RunRepository, Depends(get_run_repository)],
     provider_repo: Annotated[ProviderRepository, Depends(get_provider_repository)],
     job_queue: Annotated[JobQueue, Depends(get_job_queue)],
+    settings: Annotated[Settings, Depends(get_settings)],
 ) -> RunService:
-    return RunService(run_repo=run_repo, provider_repo=provider_repo, job_queue=job_queue)
+    return RunService(
+        run_repo=run_repo,
+        provider_repo=provider_repo,
+        job_queue=job_queue,
+        max_revisions=settings.max_revisions,
+    )

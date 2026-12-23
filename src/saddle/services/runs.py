@@ -1,10 +1,17 @@
 import uuid
 
-from saddle.db.models import GovernanceRun
+from saddle.db.models import GovernanceRun, HumanDecision
 from saddle.exceptions import ConflictError, NotFoundError
 from saddle.repositories.providers import ProviderRepository
 from saddle.repositories.runs import RunRepository
-from saddle.schemas.runs import RunCreate, RunDetailResponse, RunEventResponse, RunResponse
+from saddle.schemas.runs import (
+    HumanDecisionCreate,
+    HumanDecisionResponse,
+    RunCreate,
+    RunDetailResponse,
+    RunEventResponse,
+    RunResponse,
+)
 from saddle.worker.queue import JobQueue
 
 
@@ -14,10 +21,12 @@ class RunService:
         run_repo: RunRepository,
         provider_repo: ProviderRepository,
         job_queue: JobQueue | None = None,
+        max_revisions: int = 3,
     ) -> None:
         self._run_repo = run_repo
         self._provider_repo = provider_repo
         self._job_queue = job_queue
+        self._max_revisions = max_revisions
 
     async def create_run(
         self,
@@ -65,7 +74,45 @@ class RunService:
             raise NotFoundError("Governance run not found")
 
         events = await self._run_repo.list_events(run_id)
+        decisions = await self._run_repo.list_decisions(run_id)
         return RunDetailResponse(
             **RunResponse.model_validate(run).model_dump(),
             events=[RunEventResponse.model_validate(event) for event in events],
+            decisions=[HumanDecisionResponse.model_validate(d) for d in decisions],
         )
+
+    async def submit_decision(
+        self,
+        run_id: uuid.UUID,
+        payload: HumanDecisionCreate,
+    ) -> HumanDecisionResponse:
+        run = await self._run_repo.get_by_id(run_id)
+        if run is None:
+            raise NotFoundError("Governance run not found")
+
+        if run.status != "waiting_approval":
+            raise ConflictError(f"Run {run_id} is in status '{run.status}', not 'waiting_approval'")
+
+        if payload.action == "revise" and run.revision_count >= self._max_revisions:
+            raise ConflictError(
+                f"Maximum revisions ({self._max_revisions}) reached; approve or reject instead"
+            )
+
+        decision = HumanDecision(
+            run_id=run_id,
+            reviewer=payload.reviewer,
+            action=payload.action,
+            feedback=payload.feedback,
+        )
+        created = await self._run_repo.create_decision_with_event(
+            decision,
+            event_payload={
+                "reviewer": payload.reviewer,
+                "action": payload.action,
+                "feedback": payload.feedback,
+            },
+        )
+        if self._job_queue is not None:
+            await self._job_queue.enqueue_resume(run_id, created.id)
+
+        return HumanDecisionResponse.model_validate(created)

@@ -6,6 +6,7 @@ from typing import Any, Literal, Protocol
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
+from langgraph.types import interrupt
 from pydantic_ai import Agent
 from pydantic_ai.models import Model
 
@@ -331,40 +332,67 @@ def build_governance_graph(
         return "hitl_gate"
 
     async def hitl_gate_node(state: GovernanceState) -> GovernanceState:
-        """Escalates medium/high-risk runs; upgraded to LangGraph interrupt() in Step 9."""
+        """Pause execution via LangGraph interrupt() until a human submits a decision.
+
+        Note: Because LangGraph re-executes this node from the top upon Command(resume=...),
+        side effects like emitting `run.waiting_approval` or SNS alerts are handled once by
+        the executor when it observes `__interrupt__` in the invocation result.
+        """
+        interrupt_payload = {
+            "run_id": state.get("run_id"),
+            "namespace": state.get("namespace"),
+            "draft_response": state.get("draft_response", ""),
+            "proposed_tool_calls": state.get("proposed_tool_calls", []),
+            "verdict": "needs_review",
+            "risk_score": state.get("risk_score"),
+            "grounding_score": state.get("grounding_score"),
+            "rationale": state.get("judge_rationale", ""),
+            "policy_violations": state.get("policy_violations", []),
+            "revision_count": state.get("revision_count", 0),
+            "max_revisions": state.get("max_revisions", deps.max_revisions),
+        }
+        decision: dict[str, Any] = interrupt(interrupt_payload)
+
+        action = str(decision.get("action", "reject"))
+        feedback = decision.get("feedback")
+        reviewer = decision.get("reviewer", "reviewer")
+        revision_count = state.get("revision_count", 0)
+        max_revisions = state.get("max_revisions", deps.max_revisions)
+
+        if action == "revise":
+            if revision_count >= max_revisions:
+                action = "reject"
+                feedback = f"Maximum revisions ({max_revisions}) exceeded; rejected automatically."
+            else:
+                revision_count += 1
+
+        normalized_action: Literal["approve", "reject", "revise"] = (
+            action if action in ("approve", "reject", "revise") else "reject"
+        )
         await _emit(
             deps.publisher,
             state,
-            event_type="run.waiting_approval",
+            event_type="node.completed",
             node_name="hitl_gate",
             payload={
-                "risk_score": state.get("risk_score"),
-                "grounding_score": state.get("grounding_score"),
-                "rationale": state.get("judge_rationale"),
-                "proposed_tool_calls": state.get("proposed_tool_calls", []),
+                "action": normalized_action,
+                "reviewer": reviewer,
+                "revision_count": revision_count,
             },
         )
-        if deps.alert_notifier is not None:
-            await deps.alert_notifier.notify(
-                run_id=state["run_id"],
-                namespace=state["namespace"],
-                status="waiting_approval",
-                verdict="needs_review",
-                risk_score=state.get("risk_score"),
-                summary=state.get("judge_rationale", "Run requires human approval"),
-            )
         return {
-            "final_status": "waiting_approval",
-            "final_output": {
-                "draft_response": state.get("draft_response", ""),
-                "proposed_tool_calls": state.get("proposed_tool_calls", []),
-                "verdict": "needs_review",
-                "risk_score": state.get("risk_score"),
-                "grounding_score": state.get("grounding_score"),
-                "rationale": state.get("judge_rationale", ""),
-                "policy_violations": state.get("policy_violations", []),
-            },
+            "human_action": normalized_action,
+            "reviewer_feedback": str(feedback) if feedback is not None else None,
+            "revision_count": revision_count,
         }
+
+    def route_after_hitl(state: GovernanceState) -> Literal["allow", "block", "draft"]:
+        action = state.get("human_action", "reject")
+        if action == "approve":
+            return "allow"
+        if action == "revise":
+            return "draft"
+        return "block"
 
     async def allow_node(state: GovernanceState) -> GovernanceState:
         await _emit(deps.publisher, state, event_type="node.started", node_name="allow")
@@ -460,7 +488,11 @@ def build_governance_graph(
         route_after_judge,
         {"allow": "allow", "block": "block", "hitl_gate": "hitl_gate"},
     )
-    graph.add_edge("hitl_gate", END)
+    graph.add_conditional_edges(
+        "hitl_gate",
+        route_after_hitl,
+        {"allow": "allow", "block": "block", "draft": "draft"},
+    )
     graph.add_edge("allow", END)
     graph.add_edge("block", END)
 

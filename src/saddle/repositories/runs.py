@@ -5,7 +5,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from saddle.db.models import GovernanceRun, RunEvent
+from saddle.db.models import GovernanceRun, HumanDecision, RunEvent
 from saddle.exceptions import ConflictError, NotFoundError
 
 
@@ -112,5 +112,36 @@ class RunRepository:
             select(RunEvent)
             .where(RunEvent.run_id == run_id, RunEvent.id > after_id)
             .order_by(RunEvent.id.asc())
+        )
+        return list((await self._db.scalars(stmt)).all())
+
+    async def create_decision_with_event(
+        self,
+        decision: HumanDecision,
+        *,
+        event_payload: dict[str, Any],
+    ) -> HumanDecision:
+        self._db.add(decision)
+        await self._db.flush()
+        self._db.add(
+            RunEvent(
+                run_id=decision.run_id,
+                event_type="human.decision_submitted",
+                node_name="hitl_gate",
+                payload={"decision_id": str(decision.id), **event_payload},
+            )
+        )
+        await self._db.commit()
+        await self._db.refresh(decision)
+        return decision
+
+    async def get_decision(self, decision_id: uuid.UUID) -> HumanDecision | None:
+        return await self._db.get(HumanDecision, decision_id)
+
+    async def list_decisions(self, run_id: uuid.UUID) -> list[HumanDecision]:
+        stmt = (
+            select(HumanDecision)
+            .where(HumanDecision.run_id == run_id)
+            .order_by(HumanDecision.created_at.asc())
         )
         return list((await self._db.scalars(stmt)).all())

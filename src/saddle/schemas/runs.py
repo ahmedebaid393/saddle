@@ -1,14 +1,39 @@
 import uuid
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+DecisionAction = Literal["approve", "reject", "revise"]
 
 
 class RunCreate(BaseModel):
     namespace: str = Field(min_length=1, max_length=64)
     input_payload: dict[str, Any]
     provider_config_id: uuid.UUID | None = None
+
+
+class HumanDecisionCreate(BaseModel):
+    reviewer: str = Field(min_length=1, max_length=120)
+    action: DecisionAction
+    feedback: str | None = Field(default=None, max_length=4000)
+
+    @model_validator(mode="after")
+    def validate_revise_feedback(self) -> Self:
+        if self.action == "revise" and (self.feedback is None or not self.feedback.strip()):
+            raise ValueError("feedback is required when action is 'revise'")
+        return self
+
+
+class HumanDecisionResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    run_id: uuid.UUID
+    reviewer: str
+    action: DecisionAction
+    feedback: str | None
+    created_at: datetime
 
 
 class RunEventResponse(BaseModel):
@@ -43,3 +68,4 @@ class RunResponse(BaseModel):
 
 class RunDetailResponse(RunResponse):
     events: list[RunEventResponse] = Field(default_factory=list)
+    decisions: list[HumanDecisionResponse] = Field(default_factory=list)

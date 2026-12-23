@@ -23,6 +23,7 @@ class Settings(BaseSettings):
     default_llm_provider: ProviderType = "ollama"
     default_llm_model: str = "qwen2.5-coder:14b"
     ollama_base_url: str = "http://localhost:11434"
+    max_revisions: int = 3
 
     gemini_api_key: SecretStr | None = None
     openai_api_key: SecretStr | None = None
