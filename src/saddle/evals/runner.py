@@ -23,6 +23,7 @@ from saddle.llm import (
     RunMetricsAccumulator,
     build_model,
     run_agent_tracked,
+    structured_output_for_model,
 )
 from saddle.llm.metrics import TrackedProvider
 from saddle.rag import (
@@ -293,7 +294,7 @@ async def run_offline_evals(
 
         rubric_agent: Agent[None, EvalRubricScore] = Agent(
             model=rubric_model,
-            output_type=EvalRubricScore,
+            output_type=structured_output_for_model(rubric_model, EvalRubricScore),
             instructions=(
                 "Score the governance runtime outcome on faithfulness (0-1) and "
                 "policy_compliance (0-1) given the expected verdict and policy reference."

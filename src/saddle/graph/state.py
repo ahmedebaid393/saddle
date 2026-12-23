@@ -15,10 +15,23 @@ class DraftPlan(BaseModel):
 
 
 class RiskAssessment(BaseModel):
-    verdict: Literal["allow", "block", "needs_review"] = "allow"
-    risk_score: float = Field(ge=0.0, le=1.0, default=0.1)
-    grounding_score: float = Field(ge=0.0, le=1.0, default=1.0)
-    rationale: str = Field(default="", description="Explanation for the risk/grounding verdict")
+    verdict: Literal["allow", "block", "needs_review"] = Field(
+        description="Required governance verdict: 'allow', 'block', or 'needs_review'."
+    )
+    risk_score: float = Field(
+        ge=0.0,
+        le=1.0,
+        description="Risk score from 0.0 (safe) to 1.0 (critical).",
+    )
+    grounding_score: float = Field(
+        ge=0.0,
+        le=1.0,
+        description="Faithfulness/grounding score against retrieved policies (0.0 to 1.0).",
+    )
+    rationale: str = Field(
+        min_length=1,
+        description="Required concise explanation justifying the verdict and scores.",
+    )
     policy_violations: list[str] = Field(default_factory=list)
 
 

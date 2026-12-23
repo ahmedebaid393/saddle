@@ -1,4 +1,4 @@
-from saddle.llm.factory import build_model
+from saddle.llm.factory import build_model, structured_output_for_model
 from saddle.llm.metrics import (
     LLMCallMetrics,
     LLMExecutionResult,
@@ -24,4 +24,5 @@ __all__ = [
     "estimate_cost_usd",
     "resolve_provider_config",
     "run_agent_tracked",
+    "structured_output_for_model",
 ]

@@ -1,5 +1,6 @@
 from collections.abc import Callable
 
+from pydantic_ai import NativeOutput
 from pydantic_ai.models import Model
 from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.models.google import GoogleModel
@@ -63,3 +64,10 @@ def build_model(config: ResolvedProviderConfig) -> Model:
     if builder is None:
         raise ConfigurationError(f"Unsupported LLM provider: {config.provider!r}")
     return builder(config)
+
+
+def structured_output_for_model[T](model: Model, schema: type[T]) -> type[T] | NativeOutput[T]:
+    """Use native JSON-schema output on Ollama to avoid `final_result` wrapper quirks in Qwen."""
+    if isinstance(model, OpenAIChatModel) and getattr(model, "system", "") == "ollama":
+        return NativeOutput(schema)
+    return schema

@@ -5,6 +5,7 @@ from pydantic_ai import Agent
 from pydantic_ai.models import Model
 
 from saddle.graph.state import RiskAssessment
+from saddle.llm.factory import structured_output_for_model
 from saddle.llm.metrics import LLMExecutionResult, TrackedProvider, run_agent_tracked
 
 
@@ -34,7 +35,7 @@ class Layer2RiskJudge:
     ) -> LLMExecutionResult[RiskAssessment]:
         agent: Agent[None, RiskAssessment] = Agent(
             model=self._model,
-            output_type=RiskAssessment,
+            output_type=structured_output_for_model(self._model, RiskAssessment),
             instructions=(
                 "You are Saddle's Layer-2 Governance Risk & Hallucination Judge. "
                 "Verify policy compliance and faithfulness to the retrieved policies. "

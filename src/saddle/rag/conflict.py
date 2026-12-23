@@ -5,14 +5,29 @@ from pydantic import BaseModel, Field
 from pydantic_ai import Agent
 from pydantic_ai.models import Model
 
+from saddle.llm.factory import structured_output_for_model
+
 ConflictClassification = Literal["no_conflict", "contradiction", "duplicate", "overlap"]
 
 
 class ConflictReport(BaseModel):
-    classification: ConflictClassification = "no_conflict"
-    conflicting_policy_ids: list[str] = Field(default_factory=list)
-    summary: str = Field(default="No conflict detected")
-    details: list[str] = Field(default_factory=list)
+    classification: ConflictClassification = Field(
+        description=(
+            "Required classification: 'contradiction', 'duplicate', 'overlap', or 'no_conflict'."
+        )
+    )
+    conflicting_policy_ids: list[str] = Field(
+        default_factory=list,
+        description="Exact policy_id values from existing_active_policies that conflict.",
+    )
+    summary: str = Field(
+        min_length=1,
+        description="Clear explanation of whether and how the candidate conflicts.",
+    )
+    details: list[str] = Field(
+        default_factory=list,
+        description="Specific rule-by-rule comparison points.",
+    )
 
 
 class PolicyConflictDetector:
@@ -39,7 +54,7 @@ class PolicyConflictDetector:
 
         agent: Agent[None, ConflictReport] = Agent(
             model=self._model,
-            output_type=ConflictReport,
+            output_type=structured_output_for_model(self._model, ConflictReport),
             instructions=(
                 "You are Saddle's Policy Conflict Detector. Compare the incoming policy document "
                 "against existing active policies in the same namespace. Classify as:\n"

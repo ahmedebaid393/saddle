@@ -4,7 +4,7 @@ import uuid
 import pytest
 from cryptography.fernet import Fernet
 from pydantic import BaseModel, SecretStr
-from pydantic_ai import Agent
+from pydantic_ai import Agent, NativeOutput
 from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.models.google import GoogleModel
 from pydantic_ai.models.openai import OpenAIChatModel
@@ -21,6 +21,7 @@ from saddle.llm import (
     estimate_cost_usd,
     resolve_provider_config,
     run_agent_tracked,
+    structured_output_for_model,
 )
 from saddle.security import encrypt_secret
 
@@ -256,3 +257,26 @@ def test_run_agent_tracked_with_test_model() -> None:
     assert execution.metrics.latency_ms >= 0
     assert execution.metrics.estimated_cost_usd == 0.0
     assert execution.metrics.to_token_usage_dict()["total_tokens"] == execution.metrics.total_tokens
+
+
+def test_structured_output_for_model_uses_native_output_for_ollama() -> None:
+    class SampleSchema(BaseModel):
+        verdict: str
+
+    ollama_model = build_model(
+        ResolvedProviderConfig(
+            provider="ollama",
+            model="qwen2.5-coder:14b",
+            base_url="http://localhost:11434",
+        )
+    )
+    openai_model = build_model(
+        ResolvedProviderConfig(
+            provider="openai",
+            model="gpt-4o-mini",
+            api_key=SecretStr("sk-test"),
+        )
+    )
+
+    assert isinstance(structured_output_for_model(ollama_model, SampleSchema), NativeOutput)
+    assert structured_output_for_model(openai_model, SampleSchema) is SampleSchema

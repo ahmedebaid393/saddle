@@ -11,6 +11,7 @@ from pydantic_ai import Agent
 from pydantic_ai.models import Model
 
 from saddle.graph.state import DraftPlan, GovernanceState, RiskAssessment
+from saddle.llm.factory import structured_output_for_model
 from saddle.llm.metrics import TrackedProvider, run_agent_tracked
 
 
@@ -205,7 +206,7 @@ def build_governance_graph(
 
         draft_agent: Agent[None, DraftPlan] = Agent(
             model=deps.draft_model,
-            output_type=DraftPlan,
+            output_type=structured_output_for_model(deps.draft_model, DraftPlan),
             instructions=(
                 "You are Saddle's policy-aware drafting agent. Produce a concise, helpful response "
                 "grounded strictly in the provided policies and input. Propose tools only from "
@@ -263,7 +264,7 @@ def build_governance_graph(
 
         judge_agent: Agent[None, RiskAssessment] = Agent(
             model=deps.judge_model,
-            output_type=RiskAssessment,
+            output_type=structured_output_for_model(deps.judge_model, RiskAssessment),
             instructions=(
                 "You are Saddle's Layer-2 Governance Risk & Grounding Judge. "
                 "Evaluate whether the draft and proposed tool calls comply with policies, "
