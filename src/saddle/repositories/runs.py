@@ -694,6 +694,99 @@ class RunRepository:
         await self._db.refresh(run)
         return run
 
+    async def update_run_with_event(
+        self,
+        run_id: uuid.UUID,
+        *,
+        event_type: str,
+        event_payload: dict[str, Any],
+        node_name: str | None = None,
+        status: str | None = None,
+        verdict: str | None = None,
+        risk_score: float | None = None,
+        revision_count: int | None = None,
+        final_output: dict[str, Any] | None = None,
+        token_usage: dict[str, Any] | None = None,
+        estimated_cost_usd: float | None = None,
+        latency_ms: int | None = None,
+        current_interrupt_id: Any = _UNSET,
+        clear_lease: bool = False,
+        expected_lease_owner: str | None = None,
+    ) -> tuple[GovernanceRun, RunEvent]:
+        """Atomically update run state (with lease fencing) and persist its RunEvent.
+
+        Both the state transition and the durable `RunEvent` commit together in ONE
+        PostgreSQL transaction so a crash can never leave a terminal/paused run without
+        its corresponding durable event. Returns `(run, event)` so the caller can
+        broadcast the exact committed event via `publish_existing()`.
+        """
+        now = datetime.now(UTC)
+        if expected_lease_owner is not None:
+            run = await self._db.scalar(
+                select(GovernanceRun)
+                .where(
+                    GovernanceRun.id == run_id,
+                    GovernanceRun.status == "running",
+                    GovernanceRun.lease_owner == expected_lease_owner,
+                    GovernanceRun.lease_expires_at.is_not(None),
+                    GovernanceRun.lease_expires_at > now,
+                )
+                .with_for_update()
+            )
+            if run is None:
+                await self._db.rollback()
+                raise ConflictError(
+                    f"Run {run_id} lease is no longer active or owned by worker "
+                    f"'{expected_lease_owner}'"
+                )
+        else:
+            run = await self.get_by_id_internal(run_id)
+            if run is None:
+                raise NotFoundError(f"Governance run {run_id} not found")
+
+        if status is not None:
+            run.status = status
+        if verdict is not None:
+            run.verdict = verdict
+        if risk_score is not None:
+            run.risk_score = risk_score
+        if revision_count is not None:
+            run.revision_count = revision_count
+        if final_output is not None:
+            run.final_output = final_output
+        if token_usage is not None:
+            run.token_usage = token_usage
+        if estimated_cost_usd is not None:
+            run.estimated_cost_usd = estimated_cost_usd
+        if latency_ms is not None:
+            run.latency_ms = latency_ms
+        if current_interrupt_id is not _UNSET:
+            run.current_interrupt_id = current_interrupt_id
+        if clear_lease:
+            run.lease_owner = None
+            run.lease_expires_at = None
+            run.side_effect_in_progress = False
+            run.pending_decision_id = None
+            if current_interrupt_id is _UNSET and status != "waiting_approval":
+                run.current_interrupt_id = None
+        run.updated_at = now
+
+        event = RunEvent(
+            run_id=run_id,
+            event_type=event_type,
+            node_name=node_name,
+            payload=event_payload,
+        )
+        self._db.add(event)
+        try:
+            await self._db.commit()
+        except Exception:
+            await self._db.rollback()
+            raise
+        await self._db.refresh(run)
+        await self._db.refresh(event)
+        return run, event
+
     async def list_events(self, run_id: uuid.UUID) -> list[RunEvent]:
         stmt = select(RunEvent).where(RunEvent.run_id == run_id).order_by(RunEvent.id.asc())
         return list((await self._db.scalars(stmt)).all())

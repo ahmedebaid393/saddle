@@ -438,6 +438,40 @@ class LangGraphRunExecutor:
         kwargs.pop("current_interrupt_id", None)
         return await self._run_store.update_run(run_id, **kwargs)
 
+    async def _update_run_owned_with_event(
+        self,
+        run_id: uuid.UUID,
+        *,
+        event_type: str,
+        event_payload: dict[str, Any],
+        node_name: str | None = None,
+        **kwargs: Any,
+    ) -> tuple[GovernanceRun, Any]:
+        """Atomically persist state + durable event under lease fencing when supported."""
+        atomic_fn = getattr(self._run_store, "update_run_with_event", None)
+        if atomic_fn is not None:
+            expected_owner = (
+                self._worker_id if hasattr(self._run_store, "claim_for_execution") else None
+            )
+            updated, committed_event = await atomic_fn(
+                run_id,
+                event_type=event_type,
+                event_payload=event_payload,
+                node_name=node_name,
+                clear_lease=True,
+                expected_lease_owner=expected_owner,
+                **kwargs,
+            )
+            return updated, committed_event
+        updated = await self._update_run_owned(run_id, **kwargs)
+        event = await self._publisher.emit(
+            run_id,
+            event_type=event_type,
+            node_name=node_name,
+            payload=event_payload,
+        )
+        return updated, None if event is not None else None
+
     async def _persist_graph_outcome(
         self,
         run_id: uuid.UUID,
@@ -462,8 +496,16 @@ class LangGraphRunExecutor:
             revision_count = int(
                 interrupt_data.get("revision_count", result_state.get("revision_count", 0))
             )
-            updated = await self._update_run_owned(
+            updated, committed_event = await self._update_run_owned_with_event(
                 run_id,
+                event_type="run.waiting_approval",
+                node_name="hitl_gate",
+                event_payload={
+                    "risk_score": risk_score,
+                    "rationale": interrupt_data.get("rationale", ""),
+                    "proposed_tool_calls": interrupt_data.get("proposed_tool_calls", []),
+                    "revision_count": revision_count,
+                },
                 status="waiting_approval",
                 verdict="needs_review",
                 risk_score=risk_score,
@@ -488,17 +530,8 @@ class LangGraphRunExecutor:
                     await renew_fn(
                         run_id, ttl_seconds=self._settings.budget_reservation_ttl_seconds
                     )
-            await self._publisher.emit(
-                run_id,
-                event_type="run.waiting_approval",
-                node_name="hitl_gate",
-                payload={
-                    "risk_score": risk_score,
-                    "rationale": interrupt_data.get("rationale", ""),
-                    "proposed_tool_calls": interrupt_data.get("proposed_tool_calls", []),
-                    "revision_count": revision_count,
-                },
-            )
+            if committed_event is not None:
+                await self._publisher.publish_existing(committed_event)
             if self._alert_notifier is not None:
                 await self._alert_notifier.notify(
                     run_id=str(run_id),
@@ -516,18 +549,40 @@ class LangGraphRunExecutor:
         revision_count = result_state.get("revision_count", 0)
         final_output = result_state.get("final_output")
 
-        updated = await self._update_run_owned(
-            run_id,
-            status=final_status,
-            verdict=verdict,
-            risk_score=risk_score,
-            revision_count=revision_count,
-            final_output=final_output,
-            token_usage=accumulator.to_token_usage_dict(),
-            estimated_cost_usd=accumulator.estimated_cost_usd,
-            latency_ms=accumulator.latency_ms,
-            current_interrupt_id=None,
-        )
+        committed_event = None
+        if final_status in ("completed", "blocked"):
+            updated, committed_event = await self._update_run_owned_with_event(
+                run_id,
+                event_type=f"run.{final_status}",
+                node_name="graph",
+                event_payload={
+                    "verdict": verdict,
+                    "risk_score": risk_score,
+                    "latency_ms": accumulator.latency_ms,
+                },
+                status=final_status,
+                verdict=verdict,
+                risk_score=risk_score,
+                revision_count=revision_count,
+                final_output=final_output,
+                token_usage=accumulator.to_token_usage_dict(),
+                estimated_cost_usd=accumulator.estimated_cost_usd,
+                latency_ms=accumulator.latency_ms,
+                current_interrupt_id=None,
+            )
+        else:
+            updated = await self._update_run_owned(
+                run_id,
+                status=final_status,
+                verdict=verdict,
+                risk_score=risk_score,
+                revision_count=revision_count,
+                final_output=final_output,
+                token_usage=accumulator.to_token_usage_dict(),
+                estimated_cost_usd=accumulator.estimated_cost_usd,
+                latency_ms=accumulator.latency_ms,
+                current_interrupt_id=None,
+            )
         record_run_metrics(
             namespace=namespace,
             status=final_status,
@@ -553,16 +608,8 @@ class LangGraphRunExecutor:
                     await self._budget_ledger.reconcile_run(
                         run_id, actual_usd=accumulator.estimated_cost_usd
                     )
-            await self._publisher.emit(
-                run_id,
-                event_type=f"run.{final_status}",
-                node_name="graph",
-                payload={
-                    "verdict": verdict,
-                    "risk_score": risk_score,
-                    "latency_ms": accumulator.latency_ms,
-                },
-            )
+            if committed_event is not None:
+                await self._publisher.publish_existing(committed_event)
         return updated
 
     async def _load_run_internal(self, run_id: uuid.UUID) -> GovernanceRun | None:
@@ -619,6 +666,18 @@ class LangGraphRunExecutor:
                             "marking queued run as failed"
                         )
                         logger.error("Run %s exhausted recovery budget: %s", run_id, reason)
+                        fail_cas_fn = getattr(self._run_store, "fail_queued_run_if_unclaimed", None)
+                        if fail_cas_fn is not None:
+                            actual_run, did_fail, failed_event = await fail_cas_fn(
+                                run_id,
+                                tenant_id=getattr(refreshed, "tenant_id", "default"),
+                                reason=reason,
+                                reason_code="max_recovery_attempts_exceeded",
+                                node_name="worker",
+                            )
+                            if did_fail and failed_event is not None:
+                                await self._publisher.publish_existing(failed_event)
+                            return actual_run or refreshed
                         await self._run_store.update_run(
                             run_id,
                             status="failed",
@@ -703,8 +762,11 @@ class LangGraphRunExecutor:
             except Exception as exc:
                 logger.exception("Governance run failed: %s", exc)
                 try:
-                    await self._update_run_owned(
+                    _, committed_event = await self._update_run_owned_with_event(
                         run_id,
+                        event_type="run.failed",
+                        node_name="worker",
+                        event_payload={"error": str(exc)},
                         status="failed",
                         final_output={"error": str(exc)},
                     )
@@ -720,12 +782,8 @@ class LangGraphRunExecutor:
                 if self._budget_ledger is not None:
                     with contextlib.suppress(Exception):
                         await self._budget_ledger.release_run(run_id)
-                await self._publisher.emit(
-                    run_id,
-                    event_type="run.failed",
-                    node_name="worker",
-                    payload={"error": str(exc)},
-                )
+                if committed_event is not None:
+                    await self._publisher.publish_existing(committed_event)
                 raise
 
     async def resume(
@@ -922,21 +980,20 @@ class LangGraphRunExecutor:
                                 decision_id,
                                 reason,
                             )
-                            failed = await self._update_run_owned(
-                                run_id,
-                                status="failed",
-                                final_output={"error": reason},
-                            )
-                            await self._publisher.emit(
+                            failed, committed_event = await self._update_run_owned_with_event(
                                 run_id,
                                 event_type="run.failed",
                                 node_name="hitl_gate",
-                                payload={
+                                event_payload={
                                     "error": reason,
                                     "decision_id": str(decision_id) if decision_id else None,
                                     "reason_code": "legacy_decision_missing_interrupt_id",
                                 },
+                                status="failed",
+                                final_output={"error": reason},
                             )
+                            if committed_event is not None:
+                                await self._publisher.publish_existing(committed_event)
                             return failed
                         if active_interrupt_id != bound_interrupt_id:
                             logger.warning(
@@ -983,8 +1040,11 @@ class LangGraphRunExecutor:
             except Exception as exc:
                 logger.exception("Governance run resume failed: %s", exc)
                 try:
-                    await self._update_run_owned(
+                    _, committed_event = await self._update_run_owned_with_event(
                         run_id,
+                        event_type="run.failed",
+                        node_name="worker",
+                        event_payload={"error": str(exc)},
                         status="failed",
                         final_output={"error": str(exc)},
                     )
@@ -1000,12 +1060,8 @@ class LangGraphRunExecutor:
                 if self._budget_ledger is not None:
                     with contextlib.suppress(Exception):
                         await self._budget_ledger.release_run(run_id)
-                await self._publisher.emit(
-                    run_id,
-                    event_type="run.failed",
-                    node_name="worker",
-                    payload={"error": str(exc)},
-                )
+                if committed_event is not None:
+                    await self._publisher.publish_existing(committed_event)
                 raise
 
 

@@ -1673,3 +1673,163 @@ async def test_live_postgres_reaper_and_legacy_claim_broadcast_and_stale_excepti
             await s.execute(delete(GovernanceRun).where(GovernanceRun.tenant_id == tenant_id))
             await s.commit()
         await local_engine.dispose()
+
+
+@pytest.mark.integration
+async def test_live_postgres_atomic_state_and_event_commit_rollback_sse_catchup() -> None:
+    """Real Postgres + SSE tests for atomic update_run_with_event commit, rollback, and fencing."""
+    import json
+    from contextlib import asynccontextmanager
+
+    from saddle.exceptions import ConflictError
+    from saddle.services.streaming import RunStreamService
+    from saddle.worker import RunEventPublisher
+
+    settings = get_settings()
+    tenant_id = f"it-atomic-ev-{uuid.uuid4().hex[:8]}"
+    ok_run_id = uuid.uuid4()
+    rollback_run_id = uuid.uuid4()
+    sse_run_id = uuid.uuid4()
+    stale_run_id = uuid.uuid4()
+    local_engine = create_async_engine(settings.database_url, pool_size=6, max_overflow=2)
+    local_session_factory = async_sessionmaker(
+        local_engine, class_=AsyncSession, expire_on_commit=False
+    )
+
+    published: list[tuple[str, str]] = []
+
+    class _RecordingBus:
+        async def publish(self, channel: str, message: str) -> None:
+            published.append((channel, message))
+
+    try:
+        async with local_session_factory() as s:
+            repo = RunRepository(s)
+            for rid in (ok_run_id, rollback_run_id, sse_run_id, stale_run_id):
+                await repo.create_with_event(
+                    GovernanceRun(
+                        id=rid,
+                        tenant_id=tenant_id,
+                        namespace="support",
+                        input_payload={"message": "atomic event test"},
+                        status="queued",
+                    ),
+                    event_type="run.queued",
+                    event_payload={},
+                    enqueue_outbox=False,
+                )
+                claimed = await repo.claim_for_execution(
+                    rid, tenant_id=tenant_id, worker_id="worker-1", lease_ttl_seconds=120
+                )
+                assert claimed is not None
+
+        # 1 & 4. Atomic state + terminal event commit and single broadcast (no duplicate)
+        async with local_session_factory() as s:
+            repo = RunRepository(s)
+            publisher = RunEventPublisher(store=repo, bus=_RecordingBus())
+            updated, ev = await repo.update_run_with_event(
+                ok_run_id,
+                event_type="run.completed",
+                node_name="graph",
+                event_payload={"verdict": "allow"},
+                status="completed",
+                verdict="allow",
+                clear_lease=True,
+                expected_lease_owner="worker-1",
+            )
+            assert updated.status == "completed"
+            await publisher.publish_existing(ev)
+
+            rows = [e for e in await repo.list_events(ok_run_id) if e.event_type == "run.completed"]
+            assert len(rows) == 1
+            assert rows[0].id == ev.id
+            assert len(published) == 1
+            assert json.loads(published[0][1])["id"] == ev.id
+
+        # 2. Simulated failure before commit leaves NEITHER status NOR event persisted
+        async with local_session_factory() as s:
+            repo = RunRepository(s)
+
+            async def _boom_commit() -> None:
+                raise RuntimeError("simulated DB commit failure")
+
+            s.commit = _boom_commit  # type: ignore[method-assign]
+            with pytest.raises(RuntimeError, match="simulated DB commit failure"):
+                await repo.update_run_with_event(
+                    rollback_run_id,
+                    event_type="run.completed",
+                    node_name="graph",
+                    event_payload={"verdict": "allow"},
+                    status="completed",
+                    verdict="allow",
+                    clear_lease=True,
+                    expected_lease_owner="worker-1",
+                )
+
+        async with local_session_factory() as s:
+            repo = RunRepository(s)
+            after_rb = await repo.get_by_id(rollback_run_id, tenant_id=tenant_id, fresh=True)
+            assert after_rb is not None
+            assert after_rb.status == "running"
+            assert after_rb.lease_owner == "worker-1"
+            rb_evs = await repo.list_events(rollback_run_id)
+            assert not any(e.event_type == "run.completed" for e in rb_evs)
+
+        # 3. Crash after commit before Redis publish is recovered via SSE DB catch-up
+        class _KeepaliveOnlySubscriber:
+            @asynccontextmanager
+            async def subscribe(self, _channel: str) -> object:
+                async def _gen() -> object:
+                    # Commit waiting_approval + event in DB WITHOUT publishing to Redis
+                    async with local_session_factory() as s2:
+                        r2 = RunRepository(s2)
+                        await r2.update_run_with_event(
+                            sse_run_id,
+                            event_type="run.waiting_approval",
+                            node_name="hitl_gate",
+                            event_payload={"risk_score": 0.8},
+                            status="waiting_approval",
+                            verdict="needs_review",
+                            clear_lease=True,
+                            expected_lease_owner="worker-1",
+                        )
+                    yield ""  # keepalive tick triggers DB catch-up & terminal closure
+
+                yield _gen()
+
+        async with local_session_factory() as s:
+            repo = RunRepository(s)
+            stream_svc = RunStreamService(
+                run_reader=repo,  # type: ignore[arg-type]
+                subscriber=_KeepaliveOnlySubscriber(),  # type: ignore[arg-type]
+            )
+            frames = [
+                f async for f in stream_svc.stream(sse_run_id, last_event_id=0, tenant_id=tenant_id)
+            ]
+            assert any("event: run.waiting_approval" in f for f in frames)
+
+        # 5. Stale worker cannot commit failure state or event
+        async with local_session_factory() as s:
+            repo = RunRepository(s)
+            with pytest.raises(ConflictError):
+                await repo.update_run_with_event(
+                    stale_run_id,
+                    event_type="run.failed",
+                    node_name="worker",
+                    event_payload={"error": "stale"},
+                    status="failed",
+                    final_output={"error": "stale"},
+                    clear_lease=True,
+                    expected_lease_owner="stale-worker",
+                )
+            still_ok = await repo.get_by_id(stale_run_id, tenant_id=tenant_id, fresh=True)
+            assert still_ok is not None
+            assert still_ok.status == "running"
+            assert still_ok.lease_owner == "worker-1"
+            stale_evs = await repo.list_events(stale_run_id)
+            assert not any(e.event_type == "run.failed" for e in stale_evs)
+    finally:
+        async with local_session_factory() as s:
+            await s.execute(delete(GovernanceRun).where(GovernanceRun.tenant_id == tenant_id))
+            await s.commit()
+        await local_engine.dispose()
