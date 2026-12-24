@@ -1,13 +1,16 @@
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from saddle.db.models import GovernanceRun, HumanDecision, OutboxJob, RunEvent
 from saddle.exceptions import ConflictError, NotFoundError
+
+DEFAULT_LEASE_TTL_SECONDS = 180
+DEFAULT_MAX_EXECUTION_ATTEMPTS = 3
 
 
 class RunRepository:
@@ -61,19 +64,47 @@ class RunRepository:
         self,
         run_id: uuid.UUID,
         *,
-        tenant_id: str | None = None,
+        tenant_id: str,
+        worker_id: str = "worker",
+        lease_ttl_seconds: int = DEFAULT_LEASE_TTL_SECONDS,
+        max_attempts: int = DEFAULT_MAX_EXECUTION_ATTEMPTS,
     ) -> GovernanceRun | None:
-        """Atomically transition a run from `queued` -> `running` so only one worker claims it."""
-        conditions = [
-            GovernanceRun.id == run_id,
+        """Atomically claim a `queued` run or reclaim an expired `running` lease.
+
+        Safety invariants:
+          - Unexpired `running` leases cannot be stolen.
+          - Runs with `side_effect_in_progress = true` are NEVER blindly reclaimed.
+          - Runs at or above `max_attempts` are NEVER reclaimed.
+          - Exactly one competing worker succeeds via Postgres row-level locking on UPDATE.
+        """
+        now = datetime.now(UTC)
+        lease_expiry = now + timedelta(seconds=lease_ttl_seconds)
+        claimable = or_(
             GovernanceRun.status == "queued",
-        ]
-        if tenant_id is not None:
-            conditions.append(GovernanceRun.tenant_id == tenant_id)
+            and_(
+                GovernanceRun.status == "running",
+                or_(
+                    GovernanceRun.lease_expires_at.is_(None),
+                    GovernanceRun.lease_expires_at <= now,
+                ),
+            ),
+        )
         stmt = (
             update(GovernanceRun)
-            .where(*conditions)
-            .values(status="running", updated_at=datetime.now(UTC))
+            .where(
+                GovernanceRun.id == run_id,
+                GovernanceRun.tenant_id == tenant_id,
+                claimable,
+                GovernanceRun.side_effect_in_progress.is_(False),
+                GovernanceRun.execution_attempts < max_attempts,
+            )
+            .values(
+                status="running",
+                lease_owner=worker_id,
+                lease_expires_at=lease_expiry,
+                execution_attempts=GovernanceRun.execution_attempts + 1,
+                updated_at=now,
+            )
             .returning(GovernanceRun)
         )
         claimed = await self._db.scalar(stmt)
@@ -84,23 +115,173 @@ class RunRepository:
         await self._db.refresh(claimed)
         return claimed
 
+    async def renew_lease(
+        self,
+        run_id: uuid.UUID,
+        *,
+        worker_id: str,
+        lease_ttl_seconds: int = DEFAULT_LEASE_TTL_SECONDS,
+    ) -> bool:
+        """Extend the lease ONLY if `worker_id` is still the current owner (fencing check)."""
+        now = datetime.now(UTC)
+        stmt = (
+            update(GovernanceRun)
+            .where(
+                GovernanceRun.id == run_id,
+                GovernanceRun.status == "running",
+                GovernanceRun.lease_owner == worker_id,
+            )
+            .values(
+                lease_expires_at=now + timedelta(seconds=lease_ttl_seconds),
+                updated_at=now,
+            )
+        )
+        result = await self._db.execute(stmt)
+        await self._db.commit()
+        return int(getattr(result, "rowcount", 0) or 0) == 1
+
+    async def mark_side_effect_in_progress(
+        self,
+        run_id: uuid.UUID,
+        *,
+        worker_id: str,
+    ) -> bool:
+        """Persist non-idempotent side-effect marker before external tool execution."""
+        now = datetime.now(UTC)
+        stmt = (
+            update(GovernanceRun)
+            .where(
+                GovernanceRun.id == run_id,
+                GovernanceRun.status == "running",
+                GovernanceRun.lease_owner == worker_id,
+            )
+            .values(side_effect_in_progress=True, updated_at=now)
+        )
+        result = await self._db.execute(stmt)
+        await self._db.commit()
+        return int(getattr(result, "rowcount", 0) or 0) == 1
+
+    async def reap_expired_leases(
+        self,
+        *,
+        max_attempts: int = DEFAULT_MAX_EXECUTION_ATTEMPTS,
+        limit: int = 50,
+        now: datetime | None = None,
+    ) -> tuple[int, int]:
+        """Recover expired `running` leases safely without duplicating side effects.
+
+        Returns `(requeued, failed)` counts.
+        """
+        ts = now or datetime.now(UTC)
+        rows = list(
+            (
+                await self._db.scalars(
+                    select(GovernanceRun)
+                    .where(
+                        GovernanceRun.status == "running",
+                        GovernanceRun.lease_expires_at.is_not(None),
+                        GovernanceRun.lease_expires_at <= ts,
+                    )
+                    .order_by(GovernanceRun.lease_expires_at.asc())
+                    .limit(limit)
+                    .with_for_update(skip_locked=True)
+                )
+            ).all()
+        )
+        requeued = 0
+        failed = 0
+        for run in rows:
+            if run.side_effect_in_progress:
+                reason = (
+                    "Worker lease expired during external tool execution; "
+                    "refusing blind replay of non-idempotent side effects"
+                )
+                run.status = "failed"
+                run.lease_owner = None
+                run.lease_expires_at = None
+                run.final_output = {"error": reason}
+                run.updated_at = ts
+                self._db.add(
+                    RunEvent(
+                        run_id=run.id,
+                        event_type="run.failed",
+                        node_name="lease_reaper",
+                        payload={"error": reason, "attempts": run.execution_attempts},
+                    )
+                )
+                failed += 1
+            elif run.execution_attempts >= max_attempts:
+                reason = (
+                    f"Maximum worker execution attempts ({max_attempts}) exceeded "
+                    "after lease expiry"
+                )
+                run.status = "failed"
+                run.lease_owner = None
+                run.lease_expires_at = None
+                run.final_output = {"error": reason}
+                run.updated_at = ts
+                self._db.add(
+                    RunEvent(
+                        run_id=run.id,
+                        event_type="run.failed",
+                        node_name="lease_reaper",
+                        payload={"error": reason, "attempts": run.execution_attempts},
+                    )
+                )
+                failed += 1
+            else:
+                run.status = "queued"
+                run.lease_owner = None
+                run.lease_expires_at = None
+                run.updated_at = ts
+                self._db.add(
+                    RunEvent(
+                        run_id=run.id,
+                        event_type="run.lease_requeued",
+                        node_name="lease_reaper",
+                        payload={"attempts": run.execution_attempts},
+                    )
+                )
+                self._db.add(
+                    OutboxJob(
+                        job_type="execute_run",
+                        dedup_key=f"run:{run.id}:retry:{run.execution_attempts}",
+                        run_id=run.id,
+                        status="pending",
+                    )
+                )
+                requeued += 1
+
+        if rows:
+            await self._db.commit()
+        return requeued, failed
+
     async def claim_decision_for_resume(
         self,
         run_id: uuid.UUID,
         decision_id: uuid.UUID,
         *,
         tenant_id: str,
+        worker_id: str = "worker",
+        lease_ttl_seconds: int = DEFAULT_LEASE_TTL_SECONDS,
+        max_attempts: int = DEFAULT_MAX_EXECUTION_ATTEMPTS,
     ) -> HumanDecision | None:
-        """Atomically verify & consume a pending decision for a queued HITL resume.
+        """Atomically verify & consume a pending decision and acquire a worker lease.
 
         Guarantees:
           - `run` belongs to `tenant_id` and is currently in `queued` state.
           - `decision.run_id == run_id` and `decision.consumed_at IS NULL`.
           - `decision` is the latest pending decision for `run_id`.
-          - Transitions `run.status` -> `running` and stamps `decision.consumed_at` atomically.
+          - Transitions `run.status` -> `running`, sets lease ownership, and stamps
+            `decision.consumed_at` in one atomic transaction.
         """
         run = await self.get_by_id_for_update(run_id, tenant_id=tenant_id)
-        if run is None or run.status != "queued":
+        if (
+            run is None
+            or run.status != "queued"
+            or run.side_effect_in_progress
+            or run.execution_attempts >= max_attempts
+        ):
             await self._db.rollback()
             return None
 
@@ -129,6 +310,9 @@ class RunRepository:
         now = datetime.now(UTC)
         decision.consumed_at = now
         run.status = "running"
+        run.lease_owner = worker_id
+        run.lease_expires_at = now + timedelta(seconds=lease_ttl_seconds)
+        run.execution_attempts = int(run.execution_attempts or 0) + 1
         run.updated_at = now
         await self._db.commit()
         await self._db.refresh(decision)
@@ -233,10 +417,26 @@ class RunRepository:
         token_usage: dict[str, Any] | None = None,
         estimated_cost_usd: float | None = None,
         latency_ms: int | None = None,
+        clear_lease: bool = False,
+        expected_lease_owner: str | None = None,
     ) -> GovernanceRun:
-        run = await self.get_by_id_internal(run_id)
-        if run is None:
-            raise NotFoundError(f"Governance run {run_id} not found")
+        if expected_lease_owner is not None:
+            run = await self._db.scalar(
+                select(GovernanceRun)
+                .where(
+                    GovernanceRun.id == run_id,
+                    GovernanceRun.lease_owner == expected_lease_owner,
+                )
+                .with_for_update()
+            )
+            if run is None:
+                raise ConflictError(
+                    f"Run {run_id} lease is no longer owned by worker '{expected_lease_owner}'"
+                )
+        else:
+            run = await self.get_by_id_internal(run_id)
+            if run is None:
+                raise NotFoundError(f"Governance run {run_id} not found")
 
         if status is not None:
             run.status = status
@@ -254,6 +454,10 @@ class RunRepository:
             run.estimated_cost_usd = estimated_cost_usd
         if latency_ms is not None:
             run.latency_ms = latency_ms
+        if clear_lease:
+            run.lease_owner = None
+            run.lease_expires_at = None
+            run.side_effect_in_progress = False
 
         await self._db.commit()
         await self._db.refresh(run)
@@ -281,6 +485,8 @@ class RunRepository:
         run = await self.get_by_id_internal(decision.run_id)
         if run is not None:
             run.status = "queued"
+            run.lease_owner = None
+            run.lease_expires_at = None
         self._db.add(decision)
         await self._db.flush()
         self._db.add(
@@ -320,36 +526,69 @@ class RunRepository:
         await self._db.delete(run)
         await self._db.commit()
 
-    async def list_pending_outbox(self, *, limit: int = 50) -> list[OutboxJob]:
+    async def list_pending_outbox(
+        self,
+        *,
+        limit: int = 50,
+        now: datetime | None = None,
+    ) -> list[OutboxJob]:
+        ts = now or datetime.now(UTC)
         stmt = (
             select(OutboxJob)
-            .where(OutboxJob.status == "pending")
-            .order_by(OutboxJob.created_at.asc())
+            .where(
+                OutboxJob.status == "pending",
+                or_(OutboxJob.next_retry_at.is_(None), OutboxJob.next_retry_at <= ts),
+            )
+            .order_by(OutboxJob.next_retry_at.asc().nulls_first(), OutboxJob.created_at.asc())
             .limit(limit)
+            .with_for_update(skip_locked=True)
         )
         return list((await self._db.scalars(stmt)).all())
+
+    async def count_pending_outbox(self) -> int:
+        total = await self._db.scalar(
+            select(func.count()).select_from(OutboxJob).where(OutboxJob.status == "pending")
+        )
+        return int(total or 0)
 
     async def mark_outbox_dispatched(self, job_id: object) -> None:
         now = datetime.now(UTC)
         await self._db.execute(
             update(OutboxJob)
             .where(OutboxJob.id == job_id)
-            .values(status="dispatched", dispatched_at=now, updated_at=now)
+            .values(status="dispatched", dispatched_at=now, next_retry_at=None, updated_at=now)
         )
         await self._db.commit()
 
-    async def mark_outbox_failed(self, job_id: object, error: str) -> None:
-        now = datetime.now(UTC)
-        await self._db.execute(
-            update(OutboxJob)
-            .where(OutboxJob.id == job_id)
-            .values(
-                attempts=OutboxJob.attempts + 1,
-                last_error=error[:1000],
-                updated_at=now,
-            )
+    async def mark_outbox_failed(
+        self,
+        job_id: object,
+        error: str,
+        *,
+        base_backoff_seconds: int = 5,
+        max_backoff_seconds: int = 300,
+    ) -> str:
+        """Record failure with bounded exponential backoff; mark `failed` at max_attempts."""
+        job = await self._db.scalar(
+            select(OutboxJob).where(OutboxJob.id == job_id).with_for_update()
         )
+        if job is None:
+            return "missing"
+        now = datetime.now(UTC)
+        job.attempts = int(job.attempts or 0) + 1
+        job.last_error = error[:1000]
+        job.updated_at = now
+        if job.attempts >= int(job.max_attempts or 8):
+            job.status = "failed"
+            job.next_retry_at = None
+            outcome = "failed"
+        else:
+            delay = min(max_backoff_seconds, base_backoff_seconds * (2 ** (job.attempts - 1)))
+            job.status = "pending"
+            job.next_retry_at = now + timedelta(seconds=delay)
+            outcome = "retried"
         await self._db.commit()
+        return outcome
 
     async def get_monthly_spend_usd(self, *, tenant_id: str, namespace: str) -> float:
         now = datetime.now(UTC)

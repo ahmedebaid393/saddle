@@ -90,6 +90,12 @@ class RunService:
         if idempotency_key is not None:
             existing = await self._get_by_idempotency(idempotency_key, tenant_id)
             if existing is not None:
+                if (
+                    existing.status == "queued"
+                    and self._job_queue is not None
+                    and hasattr(self._run_repo, "list_pending_outbox")
+                ):
+                    await self._dispatch_outbox_best_effort(run_id=existing.id, kind="run")
                 return RunResponse.model_validate(existing)
 
         profile = None

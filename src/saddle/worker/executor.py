@@ -1,8 +1,11 @@
 import asyncio
 import contextlib
 import logging
+import os
+import socket
 import uuid
 from collections.abc import Awaitable
+from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -12,6 +15,7 @@ from pydantic_ai.models import Model
 
 from saddle.config import Settings
 from saddle.db.models import GovernanceRun
+from saddle.exceptions import ConflictError
 from saddle.graph import (
     AlertNotifierHook,
     GovernanceState,
@@ -101,6 +105,7 @@ class LangGraphRunExecutor:
         risk_review_threshold_override: float | None = None,
         grounding_min_score_override: float | None = None,
         budget_ledger: BudgetLedger | None = None,
+        worker_id: str | None = None,
     ) -> None:
         self._run_store = run_store
         self._provider_store = provider_store
@@ -108,6 +113,9 @@ class LangGraphRunExecutor:
         self._settings = settings
         self._encryption_key = encryption_key
         self._budget_ledger = budget_ledger
+        self._worker_id = (
+            worker_id or f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:12]}"
+        )
         self._max_revisions = (
             max_revisions_override if max_revisions_override is not None else settings.max_revisions
         )
@@ -136,29 +144,59 @@ class LangGraphRunExecutor:
         run_id: uuid.UUID,
         coro: Awaitable[dict[str, Any]],
     ) -> dict[str, Any]:
-        """Periodically renew the run's budget reservation while graph execution is in flight."""
-        renew_fn = (
+        """Periodically renew the worker lease (fencing token) and budget reservation."""
+        renew_budget_fn = (
             getattr(self._budget_ledger, "renew_reservation", None)
             if self._budget_ledger is not None
             else None
         )
-        if renew_fn is None:
+        renew_lease_fn = getattr(self._run_store, "renew_lease", None)
+        if renew_budget_fn is None and renew_lease_fn is None:
             return await coro
 
-        ttl = max(3, int(self._settings.budget_reservation_ttl_seconds))
-        interval = max(1.0, ttl / 3.0)
+        budget_ttl = max(3, int(self._settings.budget_reservation_ttl_seconds))
+        lease_ttl = max(3, int(getattr(self._settings, "worker_lease_ttl_seconds", 180)))
+        interval = max(1.0, min(budget_ttl, lease_ttl) / 3.0)
+        lease_lost = asyncio.Event()
+        work_task: asyncio.Task[dict[str, Any]] = asyncio.create_task(coro)  # type: ignore[arg-type]
 
         async def _heartbeat() -> None:
             while True:
                 await asyncio.sleep(interval)
-                try:
-                    await renew_fn(run_id, ttl_seconds=ttl)
-                except Exception:
-                    logger.warning("Failed to renew budget reservation heartbeat", exc_info=True)
+                if renew_lease_fn is not None:
+                    try:
+                        still_owned = await renew_lease_fn(
+                            run_id, worker_id=self._worker_id, lease_ttl_seconds=lease_ttl
+                        )
+                    except Exception:
+                        logger.warning("Failed to renew worker lease heartbeat", exc_info=True)
+                        still_owned = True
+                    if not still_owned:
+                        logger.warning(
+                            "Worker '%s' lost lease for run=%s; cancelling stale execution",
+                            self._worker_id,
+                            run_id,
+                        )
+                        lease_lost.set()
+                        work_task.cancel()
+                        return
+                if renew_budget_fn is not None:
+                    try:
+                        await renew_budget_fn(run_id, ttl_seconds=budget_ttl)
+                    except Exception:
+                        logger.warning(
+                            "Failed to renew budget reservation heartbeat", exc_info=True
+                        )
 
         hb_task = asyncio.create_task(_heartbeat())
         try:
-            return await coro
+            return await work_task
+        except asyncio.CancelledError:
+            if lease_lost.is_set():
+                raise ConflictError(
+                    f"Run {run_id} lease was replaced by another worker; aborting stale execution"
+                ) from None
+            raise
         finally:
             hb_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -185,11 +223,24 @@ class LangGraphRunExecutor:
     def _build_graph(
         self,
         *,
+        run_id: uuid.UUID,
         draft_model: Model,
         judge_model: Model,
         provider_label: TrackedProvider,
         model_name: str,
     ) -> Any:
+        mark_side_effect_fn = getattr(self._run_store, "mark_side_effect_in_progress", None)
+
+        async def _on_side_effect_start() -> None:
+            if mark_side_effect_fn is None:
+                return
+            owned = await mark_side_effect_fn(run_id, worker_id=self._worker_id)
+            if not owned:
+                raise ConflictError(
+                    f"Run {run_id} lease is no longer owned by worker '{self._worker_id}'; "
+                    "refusing external tool execution"
+                )
+
         deps = GraphRuntimeDeps(
             draft_model=draft_model,
             judge_model=judge_model,
@@ -204,8 +255,19 @@ class LangGraphRunExecutor:
             output_guardrail=self._output_guardrail,
             tool_executor=self._tool_executor,
             alert_notifier=self._alert_notifier,
+            on_side_effect_start=_on_side_effect_start,
         )
         return build_governance_graph(deps, checkpointer=self._checkpointer)
+
+    async def _update_run_owned(self, run_id: uuid.UUID, **kwargs: Any) -> GovernanceRun:
+        if hasattr(self._run_store, "claim_for_execution"):
+            return await self._run_store.update_run(
+                run_id,
+                clear_lease=True,
+                expected_lease_owner=self._worker_id,
+                **kwargs,
+            )
+        return await self._run_store.update_run(run_id, **kwargs)
 
     async def _persist_graph_outcome(
         self,
@@ -226,7 +288,7 @@ class LangGraphRunExecutor:
             revision_count = int(
                 interrupt_data.get("revision_count", result_state.get("revision_count", 0))
             )
-            updated = await self._run_store.update_run(
+            updated = await self._update_run_owned(
                 run_id,
                 status="waiting_approval",
                 verdict="needs_review",
@@ -279,7 +341,7 @@ class LangGraphRunExecutor:
         revision_count = result_state.get("revision_count", 0)
         final_output = result_state.get("final_output")
 
-        updated = await self._run_store.update_run(
+        updated = await self._update_run_owned(
             run_id,
             status=final_status,
             verdict=verdict,
@@ -327,24 +389,48 @@ class LangGraphRunExecutor:
             if run is None:
                 raise ValueError(f"Governance run {run_id} not found")
 
-            # Idempotent duplicate-delivery guard: never re-run live/paused/finalized runs.
-            if run.status in ("completed", "blocked", "waiting_approval", "running"):
+            # Duplicate-delivery guard: skip finalized/paused or unexpired running leases.
+            if run.status in ("completed", "blocked", "waiting_approval"):
                 logger.info("Skipping duplicate execution for run status=%s", run.status)
+                return run
+            if (
+                run.status == "running"
+                and run.lease_expires_at is not None
+                and run.lease_expires_at > datetime.now(UTC)
+            ):
+                logger.info(
+                    "Skipping execute: run=%s has active lease owned by %s until %s",
+                    run_id,
+                    run.lease_owner,
+                    run.lease_expires_at,
+                )
                 return run
 
             claim_fn = getattr(self._run_store, "claim_for_execution", None)
             if claim_fn is not None:
-                claimed = await claim_fn(run_id, tenant_id=getattr(run, "tenant_id", "default"))
+                try:
+                    claimed = await claim_fn(
+                        run_id,
+                        tenant_id=getattr(run, "tenant_id", "default"),
+                        worker_id=self._worker_id,
+                        lease_ttl_seconds=getattr(self._settings, "worker_lease_ttl_seconds", 180),
+                        max_attempts=getattr(self._settings, "worker_max_execution_attempts", 3),
+                    )
+                except TypeError:
+                    claimed = await claim_fn(run_id, tenant_id=getattr(run, "tenant_id", "default"))
                 if claimed is None:
                     refreshed = await self._load_run_internal(run_id)
                     logger.info(
-                        "Skipping execute: run=%s already claimed (status=%s)",
+                        "Skipping execute: run=%s already claimed/non-recoverable (status=%s)",
                         run_id,
                         refreshed.status if refreshed is not None else "missing",
                     )
                     return refreshed or run
                 run = claimed
             else:
+                if run.status == "running":
+                    logger.info("Skipping duplicate execution for run status=running")
+                    return run
                 await self._run_store.update_run(run_id, status="running")
 
             logger.info("Executing governance run in namespace=%s", run.namespace)
@@ -366,6 +452,7 @@ class LangGraphRunExecutor:
                     run
                 )
                 graph = self._build_graph(
+                    run_id=run_id,
                     draft_model=draft_model,
                     judge_model=judge_model,
                     provider_label=provider_label,
@@ -393,13 +480,17 @@ class LangGraphRunExecutor:
                     run_id, graph.ainvoke(graph_input, config=config)
                 )
                 return await self._persist_graph_outcome(run_id, run.namespace, result_state)
+            except ConflictError as exc:
+                logger.warning("Aborting stale execution without clobbering state: %s", exc)
+                raise
             except Exception as exc:
                 logger.exception("Governance run failed: %s", exc)
-                await self._run_store.update_run(
-                    run_id,
-                    status="failed",
-                    final_output={"error": str(exc)},
-                )
+                with contextlib.suppress(ConflictError):
+                    await self._update_run_owned(
+                        run_id,
+                        status="failed",
+                        final_output={"error": str(exc)},
+                    )
                 if self._budget_ledger is not None:
                     with contextlib.suppress(Exception):
                         await self._budget_ledger.release_run(run_id)
@@ -437,11 +528,25 @@ class LangGraphRunExecutor:
             if decision_id is not None:
                 claim_dec = getattr(self._run_store, "claim_decision_for_resume", None)
                 if claim_dec is not None:
-                    claimed_dec = await claim_dec(
-                        run_id,
-                        decision_id,
-                        tenant_id=getattr(run, "tenant_id", "default"),
-                    )
+                    try:
+                        claimed_dec = await claim_dec(
+                            run_id,
+                            decision_id,
+                            tenant_id=getattr(run, "tenant_id", "default"),
+                            worker_id=self._worker_id,
+                            lease_ttl_seconds=getattr(
+                                self._settings, "worker_lease_ttl_seconds", 180
+                            ),
+                            max_attempts=getattr(
+                                self._settings, "worker_max_execution_attempts", 3
+                            ),
+                        )
+                    except TypeError:
+                        claimed_dec = await claim_dec(
+                            run_id,
+                            decision_id,
+                            tenant_id=getattr(run, "tenant_id", "default"),
+                        )
                     if claimed_dec is None:
                         logger.warning(
                             "Skipping duplicate/stale/mismatched resume decision=%s for run=%s",
@@ -476,6 +581,7 @@ class LangGraphRunExecutor:
                     run
                 )
                 graph = self._build_graph(
+                    run_id=run_id,
                     draft_model=draft_model,
                     judge_model=judge_model,
                     provider_label=provider_label,
@@ -489,13 +595,17 @@ class LangGraphRunExecutor:
                     run_id, graph.ainvoke(resume_cmd, config=config)
                 )
                 return await self._persist_graph_outcome(run_id, run.namespace, result_state)
+            except ConflictError as exc:
+                logger.warning("Aborting stale resume without clobbering state: %s", exc)
+                raise
             except Exception as exc:
                 logger.exception("Governance run resume failed: %s", exc)
-                await self._run_store.update_run(
-                    run_id,
-                    status="failed",
-                    final_output={"error": str(exc)},
-                )
+                with contextlib.suppress(ConflictError):
+                    await self._update_run_owned(
+                        run_id,
+                        status="failed",
+                        final_output={"error": str(exc)},
+                    )
                 if self._budget_ledger is not None:
                     with contextlib.suppress(Exception):
                         await self._budget_ledger.release_run(run_id)

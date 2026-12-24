@@ -4,6 +4,7 @@ import uuid
 from contextlib import AsyncExitStack
 from typing import Any
 
+from arq import cron
 from arq.connections import RedisSettings
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -214,17 +215,65 @@ async def dispatch_pending_outbox(ctx: dict[str, Any]) -> dict[str, int]:
     queue = ArqJobQueue(settings.redis_url)
     try:
         async with session_factory() as session:
-            dispatcher = OutboxDispatcher(RunRepository(session), queue)
+            dispatcher = OutboxDispatcher(
+                RunRepository(session),
+                queue,
+                base_backoff_seconds=settings.outbox_base_backoff_seconds,
+                max_backoff_seconds=settings.outbox_max_backoff_seconds,
+            )
             dispatched, failed = await dispatcher.dispatch_pending()
+            if dispatched or failed:
+                logger.info(
+                    "Outbox dispatcher cycle complete: dispatched=%d failed=%d",
+                    dispatched,
+                    failed,
+                )
             return {"dispatched": dispatched, "failed": failed}
     finally:
         await queue.close()
 
 
+async def recover_expired_leases(ctx: dict[str, Any]) -> dict[str, int]:
+    """Reap expired `running` worker leases safely without duplicating side effects."""
+    settings = ctx["settings"]
+    session_factory = ctx["session_factory"]
+    async with session_factory() as session:
+        repo = RunRepository(session)
+        requeued, failed = await repo.reap_expired_leases(
+            max_attempts=settings.worker_max_execution_attempts
+        )
+        if requeued or failed:
+            logger.warning(
+                "Lease reaper cycle complete: requeued=%d failed=%d",
+                requeued,
+                failed,
+            )
+        return {"requeued": requeued, "failed": failed}
+
+
 class WorkerSettings:
     """ARQ worker entrypoint: `uv run arq saddle.worker.WorkerSettings`."""
 
-    functions = [execute_governance_run, resume_governance_run, dispatch_pending_outbox]
+    functions = [
+        execute_governance_run,
+        resume_governance_run,
+        dispatch_pending_outbox,
+        recover_expired_leases,
+    ]
+    cron_jobs = [
+        cron(
+            dispatch_pending_outbox,
+            second={0, 15, 30, 45},
+            run_at_startup=True,
+            unique=True,
+        ),
+        cron(
+            recover_expired_leases,
+            second={10, 40},
+            run_at_startup=True,
+            unique=True,
+        ),
+    ]
     on_startup = startup
     on_shutdown = shutdown
     redis_settings = RedisSettings.from_dsn(get_settings().redis_url)

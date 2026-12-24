@@ -107,6 +107,7 @@ async def test_live_postgres_checkpointer_idempotency_and_redis_pubsub() -> None
                     action="approve",
                     reviewer="it-reviewer",
                     feedback=None,
+                    decision_id=decision.id,
                 )
                 assert done.status == "completed"
 
@@ -306,5 +307,123 @@ async def test_live_postgres_budget_reservation_concurrency_and_reconciliation()
             )
             if profile_id is not None:
                 await s.execute(delete(PolicyProfile).where(PolicyProfile.id == profile_id))
+            await s.commit()
+        await local_engine.dispose()
+
+
+@pytest.mark.integration
+async def test_live_postgres_worker_lease_recovery_and_outbox_skip_locked() -> None:
+    from saddle.db.models import HumanDecision, OutboxJob
+
+    settings = get_settings()
+    local_engine = create_async_engine(settings.database_url, pool_size=8, max_overflow=4)
+    local_session_factory = async_sessionmaker(
+        local_engine, class_=AsyncSession, expire_on_commit=False
+    )
+
+    tenant_id = f"it-lease-{uuid.uuid4().hex[:8]}"
+    run_id = uuid.uuid4()
+    side_effect_run_id = uuid.uuid4()
+    decision_id = uuid.uuid4()
+
+    try:
+        async with local_session_factory() as s:
+            repo = RunRepository(s)
+            await repo.create_with_event(
+                GovernanceRun(
+                    id=run_id,
+                    tenant_id=tenant_id,
+                    namespace="support",
+                    input_payload={"message": "lease test"},
+                    status="queued",
+                ),
+                event_type="run.queued",
+                event_payload={"namespace": "support"},
+            )
+            await repo.create_with_event(
+                GovernanceRun(
+                    id=side_effect_run_id,
+                    tenant_id=tenant_id,
+                    namespace="support",
+                    input_payload={"message": "side effect test"},
+                    status="running",
+                    lease_owner="dead-worker",
+                    lease_expires_at=datetime.now(UTC) - timedelta(seconds=60),
+                    execution_attempts=1,
+                    side_effect_in_progress=True,
+                ),
+                event_type="run.queued",
+                event_payload={"namespace": "support"},
+                enqueue_outbox=False,
+            )
+
+        # 1. Two workers race to claim the same queued run -> strictly ONE wins!
+        async def _try_claim(wid: str) -> bool:
+            async with local_session_factory() as s:
+                r = RunRepository(s)
+                claimed = await r.claim_for_execution(
+                    run_id, tenant_id=tenant_id, worker_id=wid, lease_ttl_seconds=180
+                )
+                return claimed is not None
+
+        outcomes = await asyncio.gather(_try_claim("worker-1"), _try_claim("worker-2"))
+        assert outcomes.count(True) == 1
+        assert outcomes.count(False) == 1
+
+        # 2. Expired lease with NO side effects is requeued + outbox retry job created;
+        #    Expired lease WITH side_effect_in_progress=True transitions to FAILED (no replay!)
+        async with local_session_factory() as s:
+            await s.execute(
+                update(GovernanceRun)
+                .where(GovernanceRun.id == run_id)
+                .values(lease_expires_at=datetime.now(UTC) - timedelta(seconds=30))
+            )
+            await s.commit()
+
+        async with local_session_factory() as s:
+            repo = RunRepository(s)
+            requeued, failed = await repo.reap_expired_leases(max_attempts=3)
+            assert requeued >= 1
+            assert failed >= 1
+
+            r_requeued = await repo.get_by_id(run_id, tenant_id=tenant_id, fresh=True)
+            assert r_requeued is not None and r_requeued.status == "queued"
+
+            r_failed = await repo.get_by_id(side_effect_run_id, tenant_id=tenant_id, fresh=True)
+            assert r_failed is not None and r_failed.status == "failed"
+
+        # 3. Consumed HITL decision CANNOT be claimed twice
+        async with local_session_factory() as s:
+            repo = RunRepository(s)
+            await repo.create_decision_with_event(
+                HumanDecision(
+                    id=decision_id,
+                    run_id=run_id,
+                    reviewer="alice",
+                    action="approve",
+                    feedback="ok",
+                ),
+                event_payload={"action": "approve"},
+            )
+
+        async with local_session_factory() as s:
+            repo = RunRepository(s)
+            d1 = await repo.claim_decision_for_resume(
+                run_id, decision_id, tenant_id=tenant_id, worker_id="w-hitl-1"
+            )
+            assert d1 is not None
+            assert d1.consumed_at is not None
+
+            # Second attempt to claim the exact same decision fails!
+            d2 = await repo.claim_decision_for_resume(
+                run_id, decision_id, tenant_id=tenant_id, worker_id="w-hitl-2"
+            )
+            assert d2 is None
+    finally:
+        async with local_session_factory() as s:
+            await s.execute(
+                delete(OutboxJob).where(OutboxJob.run_id.in_([run_id, side_effect_run_id]))
+            )
+            await s.execute(delete(GovernanceRun).where(GovernanceRun.tenant_id == tenant_id))
             await s.commit()
         await local_engine.dispose()

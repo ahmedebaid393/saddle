@@ -107,6 +107,7 @@ class GraphRuntimeDeps:
     output_guardrail: OutputGuardrailHook | None = None
     tool_executor: ToolExecutorHook | None = None
     alert_notifier: AlertNotifierHook | None = None
+    on_side_effect_start: Any | None = None
 
 
 async def _emit(
@@ -497,6 +498,8 @@ def build_governance_graph(
         proposed = state.get("proposed_tool_calls", [])
         advisory_mode = state.get("input_payload", {}).get("_execution_mode") == "advisory"
         if proposed and not advisory_mode and deps.tool_executor is not None:
+            if deps.on_side_effect_start is not None:
+                await deps.on_side_effect_start()
             hitl_approved = state.get("human_action") == "approve"
             try:
                 raw_tool_results = await deps.tool_executor.execute_tools(
