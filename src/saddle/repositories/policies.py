@@ -16,11 +16,12 @@ class PolicyRepository:
         self,
         policy_id: uuid.UUID,
         *,
-        tenant_id: str | None = None,
+        tenant_id: str,
     ) -> PolicyDocument | None:
-        stmt = select(PolicyDocument).where(PolicyDocument.id == policy_id)
-        if tenant_id is not None:
-            stmt = stmt.where(PolicyDocument.tenant_id == tenant_id)
+        stmt = select(PolicyDocument).where(
+            PolicyDocument.id == policy_id,
+            PolicyDocument.tenant_id == tenant_id,
+        )
         return await self._db.scalar(stmt)
 
     async def list_documents(
@@ -108,12 +109,17 @@ class PolicyRepository:
         policy_id: uuid.UUID,
         *,
         new_status: str,
+        tenant_id: str,
         supersede_ids: list[uuid.UUID] | None = None,
-        tenant_id: str | None = None,
     ) -> PolicyDocument:
-        stmt = select(PolicyDocument).where(PolicyDocument.id == policy_id).with_for_update()
-        if tenant_id is not None:
-            stmt = stmt.where(PolicyDocument.tenant_id == tenant_id)
+        stmt = (
+            select(PolicyDocument)
+            .where(
+                PolicyDocument.id == policy_id,
+                PolicyDocument.tenant_id == tenant_id,
+            )
+            .with_for_update()
+        )
         doc = await self._db.scalar(stmt)
         if doc is None:
             raise NotFoundError(f"Policy document {policy_id} not found")

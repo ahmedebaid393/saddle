@@ -98,7 +98,7 @@ async def test_live_postgres_checkpointer_idempotency_and_redis_pubsub() -> None
                     HumanDecisionCreate(reviewer="it-reviewer", action="approve"),
                 )
                 assert decision.action == "approve"
-                refreshed = await run_repo.get_by_id(r1.id, fresh=True)
+                refreshed = await run_repo.get_by_id(r1.id, tenant_id="default", fresh=True)
                 assert isinstance(refreshed, GovernanceRun)
                 assert refreshed.status == "queued"
 

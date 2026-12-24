@@ -45,10 +45,14 @@ class _InMemoryProviderRepo:
     async def list_all(self) -> list[ProviderConfig]:
         return list(self.rows.values())
 
-    async def get_by_id(self, provider_id: uuid.UUID) -> ProviderConfig | None:
+    async def get_by_id(
+        self, provider_id: uuid.UUID, *, tenant_id: str | None = None
+    ) -> ProviderConfig | None:
+        del tenant_id
         return self.rows.get(provider_id)
 
-    async def get_default(self) -> ProviderConfig | None:
+    async def get_default(self, *, tenant_id: str = "default") -> ProviderConfig | None:
+        del tenant_id
         for row in self.rows.values():
             if row.is_default:
                 return row
@@ -68,10 +72,16 @@ class _RaceAwareRunRepo:
         self.simulate_race_once = False
         self._seq = 0
 
-    async def get_by_id(self, run_id: uuid.UUID) -> GovernanceRun | None:
+    async def get_by_id(
+        self, run_id: uuid.UUID, *, tenant_id: str | None = None, fresh: bool = False
+    ) -> GovernanceRun | None:
+        del tenant_id, fresh
         return self.runs.get(run_id)
 
-    async def get_by_idempotency_key(self, key: str) -> GovernanceRun | None:
+    async def get_by_idempotency_key(
+        self, key: str, *, tenant_id: str = "default"
+    ) -> GovernanceRun | None:
+        del tenant_id
         for run in self.runs.values():
             if run.idempotency_key == key:
                 return run

@@ -676,6 +676,7 @@ async def test_resumed_hitl_run_cannot_spend_without_active_reservation_and_fail
         settings=settings,
         budget_ledger=ledger,
     )
+    repo.runs[created.id].status = "queued"
     with pytest.raises(RateLimitExceededError, match="no longer active"):
         await executor.resume(created.id, action="approve", reviewer="alice", feedback=None)
     assert model_called is False

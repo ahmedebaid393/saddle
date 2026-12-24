@@ -76,11 +76,14 @@ async def test_signed_webhook_connector_sends_verifiable_hmac_signature() -> Non
                 endpoint_url="https://hooks.customer.example/tools/jira",
                 signing_secret=secret,
                 http_client=client,
+                trust_http_client=True,
+                allow_private=True,
             )
         )
         results = await registry.execute_tools(
             "eng-ops",
             [{"tool_name": "create_jira_ticket", "arguments": {"title": "Prod alert"}}],
+            hitl_approved=True,
         )
 
     assert verified_calls == 1

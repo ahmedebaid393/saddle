@@ -160,7 +160,7 @@ async def test_sse_reconnect_cursor_positions(cursor: int, expected_ids: list[in
             yield _it()
 
     stream = RunStreamService(run_reader=store, subscriber=_EmptySub())
-    frames = [f async for f in stream.stream(run_id, last_event_id=cursor)]
+    frames = [f async for f in stream.stream(run_id, last_event_id=cursor, tenant_id="default")]
     got_ids = [
         int(line.split(":", 1)[1].strip())
         for f in frames
@@ -221,7 +221,7 @@ async def test_sse_uses_fresh_db_read_avoiding_stale_identity_map_status() -> No
             yield _it()
 
     stream = RunStreamService(run_reader=_StaleAwareReader(), subscriber=_NeverYieldSub())
-    frames = [f async for f in stream.stream(run_id, last_event_id=0)]
+    frames = [f async for f in stream.stream(run_id, last_event_id=0, tenant_id="default")]
     assert len(frames) == 2
     assert "event: run.completed" in frames[1]
     assert fresh_flags[-1] is True
@@ -345,7 +345,7 @@ async def test_sse_live_deduplication_zero_gaps_zero_duplicates() -> None:
             yield _it()
 
     stream = RunStreamService(run_reader=store, subscriber=_ReplaySub())
-    frames = [f async for f in stream.stream(run_id, last_event_id=0)]
+    frames = [f async for f in stream.stream(run_id, last_event_id=0, tenant_id="default")]
     ids = [
         int(line.split(":", 1)[1].strip())
         for f in frames

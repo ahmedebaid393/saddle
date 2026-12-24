@@ -42,6 +42,21 @@ class RateLimiter(Protocol):
     async def check_rate_limit(self, *, tenant_id: str, namespace: str, limit_rpm: int) -> None: ...
 
 
+# Atomic INCR + EXPIRE Lua script so keys can never persist without a TTL.
+_ATOMIC_INCR_WITH_TTL_LUA = """
+local current = redis.call('INCR', KEYS[1])
+if current == 1 then
+    redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
+else
+    local ttl = redis.call('TTL', KEYS[1])
+    if ttl < 0 then
+        redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
+    end
+end
+return current
+"""
+
+
 class RedisRateLimiter:
     """Fixed-minute Redis rate limiter with explicit configurable Redis-outage policy.
 
@@ -105,9 +120,13 @@ class RedisRateLimiter:
             return
 
         try:
-            count = await self._redis.incr(key)
-            if count == 1:
-                await self._redis.expire(key, 65)
+            eval_fn = getattr(self._redis, "eval", None)
+            if eval_fn is not None:
+                count = int(await eval_fn(_ATOMIC_INCR_WITH_TTL_LUA, 1, key, 65))
+            else:
+                count = await self._redis.incr(key)
+                if count == 1:
+                    await self._redis.expire(key, 65)
         except Exception as exc:
             error_kind = _classify_redis_error(exc)
             RATE_LIMIT_ERRORS_TOTAL.labels(

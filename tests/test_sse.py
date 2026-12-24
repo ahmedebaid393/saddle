@@ -17,7 +17,10 @@ class _FakeStreamRunReader:
         self._run = run
         self._events = events
 
-    async def get_by_id(self, run_id: uuid.UUID) -> GovernanceRun | None:
+    async def get_by_id(
+        self, run_id: uuid.UUID, *, tenant_id: str = "default", fresh: bool = False
+    ) -> GovernanceRun | None:
+        del tenant_id, fresh
         return self._run if run_id == self._run.id else None
 
     async def list_events_after(self, run_id: uuid.UUID, after_id: int = 0) -> list[RunEvent]:
@@ -67,7 +70,7 @@ async def test_sse_replays_persisted_events_with_last_event_id_and_deduplicates_
         subscriber=_FakeSubscriber(live),
     )
 
-    frames = [frame async for frame in service.stream(run_id, last_event_id=1)]
+    frames = [frame async for frame in service.stream(run_id, last_event_id=1, tenant_id="default")]
     assert len(frames) == 3
     assert "id: 2\nevent: run.started\n" in frames[0]
     assert "id: 3\nevent: node.completed\n" in frames[1]

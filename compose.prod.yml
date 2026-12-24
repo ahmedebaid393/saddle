@@ -45,7 +45,7 @@ services:
       # Optional after initial admin API key is created (one_time mode disables it automatically)
       ADMIN_BOOTSTRAP_KEY: ${ADMIN_BOOTSTRAP_KEY:-}
       ADMIN_BOOTSTRAP_MODE: ${ADMIN_BOOTSTRAP_MODE:-one_time}
-      RATE_LIMIT_FAILURE_MODE: ${RATE_LIMIT_FAILURE_MODE:-local_fallback}
+      RATE_LIMIT_FAILURE_MODE: ${RATE_LIMIT_FAILURE_MODE:-fail_closed}
       ENCRYPTION_KEY: ${ENCRYPTION_KEY:?Set ENCRYPTION_KEY (Fernet key)}
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:?Set POSTGRES_USER}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-saddle}
       REDIS_URL: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD}@redis:6379/0
@@ -75,7 +75,7 @@ services:
       # Optional after initial admin API key is created (one_time mode disables it automatically)
       ADMIN_BOOTSTRAP_KEY: ${ADMIN_BOOTSTRAP_KEY:-}
       ADMIN_BOOTSTRAP_MODE: ${ADMIN_BOOTSTRAP_MODE:-one_time}
-      RATE_LIMIT_FAILURE_MODE: ${RATE_LIMIT_FAILURE_MODE:-local_fallback}
+      RATE_LIMIT_FAILURE_MODE: ${RATE_LIMIT_FAILURE_MODE:-fail_closed}
       ENCRYPTION_KEY: ${ENCRYPTION_KEY:?Set ENCRYPTION_KEY (Fernet key)}
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:?Set POSTGRES_USER}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-saddle}
       REDIS_URL: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD}@redis:6379/0

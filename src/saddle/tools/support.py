@@ -64,6 +64,16 @@ class SupportToolset:
         order = self._orders.get(order_id)
         if order is None:
             raise ValueError(f"Order '{order_id}' not found")
+        if str(order.get("status", "")).strip().lower() != "delivered":
+            raise ValueError(
+                f"Order '{order_id}' is not eligible for refund (status='{order.get('status')}')"
+            )
+        days_since_delivery = order.get("days_since_delivery")
+        if days_since_delivery is None or int(days_since_delivery) > 30:
+            raise ValueError(
+                f"Order '{order_id}' is outside the 30-day refund window "
+                f"(days_since_delivery={days_since_delivery})"
+            )
         if amount > float(order["amount_usd"]):
             raise ValueError(
                 f"Refund amount ${amount:.2f} exceeds order total ${order['amount_usd']:.2f}"
@@ -97,7 +107,8 @@ def register_support_tools(
                 "required": ["order_id"],
             },
             handler=active.lookup_order,
-        )
+        ),
+        builtin=True,
     )
     registry.register(
         ToolDefinition(
@@ -115,6 +126,7 @@ def register_support_tools(
                 "required": ["order_id", "amount_usd", "reason"],
             },
             handler=active.issue_refund,
-        )
+        ),
+        builtin=True,
     )
     return active

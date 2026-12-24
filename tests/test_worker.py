@@ -25,10 +25,16 @@ class _InMemoryRunRepo:
         self.events: list[RunEvent] = []
         self._event_seq = 0
 
-    async def get_by_id(self, run_id: uuid.UUID) -> GovernanceRun | None:
+    async def get_by_id(
+        self, run_id: uuid.UUID, *, tenant_id: str | None = None, fresh: bool = False
+    ) -> GovernanceRun | None:
+        del tenant_id, fresh
         return self.runs.get(run_id)
 
-    async def get_by_idempotency_key(self, idempotency_key: str) -> GovernanceRun | None:
+    async def get_by_idempotency_key(
+        self, idempotency_key: str, *, tenant_id: str = "default"
+    ) -> GovernanceRun | None:
+        del tenant_id
         for run in self.runs.values():
             if run.idempotency_key == idempotency_key:
                 return run
@@ -111,10 +117,14 @@ class _InMemoryRunRepo:
 
 
 class _InMemoryProviderRepo:
-    async def get_by_id(self, provider_id: uuid.UUID) -> ProviderConfig | None:
+    async def get_by_id(
+        self, provider_id: uuid.UUID, *, tenant_id: str | None = None
+    ) -> ProviderConfig | None:
+        del provider_id, tenant_id
         return None
 
-    async def get_default(self) -> ProviderConfig | None:
+    async def get_default(self, *, tenant_id: str = "default") -> ProviderConfig | None:
+        del tenant_id
         return None
 
 

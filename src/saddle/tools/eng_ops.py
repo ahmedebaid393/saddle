@@ -108,7 +108,8 @@ def register_eng_ops_tools(
                 "required": ["owner", "repo", "issue_number"],
             },
             handler=active.fetch_github_issue,
-        )
+        ),
+        builtin=True,
     )
     registry.register(
         ToolDefinition(
@@ -127,6 +128,7 @@ def register_eng_ops_tools(
                 "required": ["flag_name", "environment", "enabled", "reason"],
             },
             handler=active.toggle_feature_flag,
-        )
+        ),
+        builtin=True,
     )
     return active

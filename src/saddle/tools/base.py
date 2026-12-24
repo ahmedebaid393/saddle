@@ -2,7 +2,14 @@ from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
 from typing import Any, Literal
 
+from saddle.exceptions import ConfigurationError
+
 type ToolHandler = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
+
+RESERVED_BUILTIN_TOOLS: dict[str, frozenset[str]] = {
+    "support": frozenset({"lookup_order", "issue_refund"}),
+    "eng-ops": frozenset({"fetch_github_issue", "toggle_feature_flag"}),
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,13 +44,23 @@ class ToolExecutionRecord:
 
 
 class ToolRegistry:
-    """Namespace-scoped tool registry enforcing strict tenant/domain isolation."""
+    """Namespace-scoped tool registry enforcing built-in protection and HITL execution gates."""
 
     def __init__(self) -> None:
         self._tools: dict[tuple[str, str], ToolDefinition] = {}
+        self._builtin_keys: set[tuple[str, str]] = set()
 
-    def register(self, tool: ToolDefinition) -> None:
-        self._tools[(tool.namespace, tool.name)] = tool
+    def register(self, tool: ToolDefinition, *, builtin: bool = False) -> None:
+        key = (tool.namespace, tool.name)
+        reserved = RESERVED_BUILTIN_TOOLS.get(tool.namespace, frozenset())
+        if not builtin and (key in self._builtin_keys or tool.name in reserved):
+            raise ConfigurationError(
+                f"Cannot register custom tool '{tool.name}' in namespace '{tool.namespace}': "
+                "name is reserved for a built-in tool"
+            )
+        self._tools[key] = tool
+        if builtin:
+            self._builtin_keys.add(key)
 
     def get(self, namespace: str, tool_name: str) -> ToolDefinition | None:
         return self._tools.get((namespace, tool_name))
@@ -57,6 +74,8 @@ class ToolRegistry:
         self,
         namespace: str,
         tool_calls: list[dict[str, Any]],
+        *,
+        hitl_approved: bool = False,
     ) -> list[dict[str, Any]]:
         records: list[dict[str, Any]] = []
         for call in tool_calls:
@@ -81,6 +100,20 @@ class ToolRegistry:
                         arguments=arguments,
                         success=False,
                         error=f"Tool '{tool_name}' is not permitted in namespace '{namespace}'",
+                    ).to_dict()
+                )
+                continue
+
+            if tool.risk_level == "high" and not hitl_approved:
+                records.append(
+                    ToolExecutionRecord(
+                        tool_name=tool_name,
+                        arguments=arguments,
+                        success=False,
+                        error=(
+                            f"High-risk tool '{tool_name}' in namespace '{namespace}' requires "
+                            "explicit human approval (HITL) before execution"
+                        ),
                     ).to_dict()
                 )
                 continue

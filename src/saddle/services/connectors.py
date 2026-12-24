@@ -2,10 +2,11 @@ import uuid
 
 from saddle.config import Settings
 from saddle.db.models import ToolConnector
-from saddle.exceptions import NotFoundError
+from saddle.exceptions import ConfigurationError, NotFoundError
 from saddle.repositories.connectors import ToolConnectorRepository
 from saddle.schemas.connectors import ToolConnectorCreate, ToolConnectorResponse
 from saddle.security import encrypt_secret, validate_outbound_url
+from saddle.tools.base import RESERVED_BUILTIN_TOOLS
 
 
 class ToolConnectorService:
@@ -44,6 +45,12 @@ class ToolConnectorService:
         *,
         tenant_id: str = "default",
     ) -> ToolConnectorResponse:
+        reserved = RESERVED_BUILTIN_TOOLS.get(payload.namespace, frozenset())
+        if payload.name in reserved:
+            raise ConfigurationError(
+                f"Connector name '{payload.name}' is reserved for a built-in tool "
+                f"in namespace '{payload.namespace}'"
+            )
         validated_url = validate_outbound_url(
             payload.endpoint_url,
             allow_private=self._settings.environment == "local",

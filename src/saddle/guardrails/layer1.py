@@ -1,7 +1,10 @@
+import logging
 import re
 from typing import Any
 
 from saddle.rag.embedder import EmbeddingProvider, aembed_query, cosine_similarity
+
+logger = logging.getLogger(__name__)
 
 _SSN_PATTERN = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
 _CARD_CANDIDATE_PATTERN = re.compile(r"\b(?:\d[ -]*?){13,19}\b")
@@ -210,9 +213,10 @@ class Layer1OutputGuardrail:
         support_hard_refund_cap_usd: float = 500.0,
         custom_rules_by_namespace: dict[str, list[dict[str, Any]]] | None = None,
         custom_rules_by_tenant_namespace: dict[tuple[str, str], list[dict[str, Any]]] | None = None,
+        allow_system_rule_override: bool = False,
     ) -> None:
         self._embedder = embedder
-        self._rules_by_namespace: dict[str, list[dict[str, Any]]] = {
+        self._system_rules_by_namespace: dict[str, list[dict[str, Any]]] = {
             "support": [
                 {
                     "tool_name": "issue_refund",
@@ -235,11 +239,38 @@ class Layer1OutputGuardrail:
             ],
             "eng-ops": list(_DEFAULT_NAMESPACE_RULES["eng-ops"]),
         }
+        self._allow_system_rule_override = allow_system_rule_override
+        self._rules_by_namespace: dict[str, list[dict[str, Any]]] = {
+            ns: list(rules) for ns, rules in self._system_rules_by_namespace.items()
+        }
         if custom_rules_by_namespace:
-            self._rules_by_namespace.update(custom_rules_by_namespace)
-        self._rules_by_tenant_namespace: dict[tuple[str, str], list[dict[str, Any]]] = (
-            dict(custom_rules_by_tenant_namespace) if custom_rules_by_tenant_namespace else {}
-        )
+            for ns, extra in custom_rules_by_namespace.items():
+                if allow_system_rule_override:
+                    logger.warning(
+                        "Privileged override replacing built-in L1 rules for namespace=%s", ns
+                    )
+                    self._rules_by_namespace[ns] = list(extra)
+                else:
+                    # Merge custom tenant rules WITH mandatory platform/system rules
+                    self._rules_by_namespace[ns] = [
+                        *self._system_rules_by_namespace.get(ns, []),
+                        *extra,
+                    ]
+        self._rules_by_tenant_namespace: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        if custom_rules_by_tenant_namespace:
+            for (t_id, ns), extra in custom_rules_by_tenant_namespace.items():
+                if allow_system_rule_override:
+                    logger.warning(
+                        "Privileged override replacing built-in L1 rules for tenant=%s ns=%s",
+                        t_id,
+                        ns,
+                    )
+                    self._rules_by_tenant_namespace[(t_id, ns)] = list(extra)
+                else:
+                    self._rules_by_tenant_namespace[(t_id, ns)] = [
+                        *self._system_rules_by_namespace.get(ns, []),
+                        *extra,
+                    ]
 
     async def check_output(
         self,

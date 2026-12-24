@@ -136,6 +136,8 @@ async def test_webhook_rejects_oversized_response_and_disables_redirects() -> No
             description="test",
             endpoint_url="https://hooks.example.com/tool",
             http_client=client,
+            trust_http_client=True,
+            allow_private=True,
             max_response_bytes=512,
         )
         with pytest.raises(ValueError, match="exceeded maximum allowed size"):
@@ -152,6 +154,8 @@ async def test_webhook_rejects_oversized_response_and_disables_redirects() -> No
             description="test",
             endpoint_url="https://hooks.example.com/tool",
             http_client=client,
+            trust_http_client=True,
+            allow_private=True,
         )
         with pytest.raises(httpx.HTTPStatusError):
             await tool.handler({})

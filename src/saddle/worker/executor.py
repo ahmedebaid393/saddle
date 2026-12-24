@@ -98,6 +98,8 @@ class LangGraphRunExecutor:
         alert_notifier: AlertNotifierHook | None = None,
         encryption_key: str | None = None,
         max_revisions_override: int | None = None,
+        risk_review_threshold_override: float | None = None,
+        grounding_min_score_override: float | None = None,
         budget_ledger: BudgetLedger | None = None,
     ) -> None:
         self._run_store = run_store
@@ -108,6 +110,12 @@ class LangGraphRunExecutor:
         self._budget_ledger = budget_ledger
         self._max_revisions = (
             max_revisions_override if max_revisions_override is not None else settings.max_revisions
+        )
+        self._risk_review_threshold = (
+            risk_review_threshold_override if risk_review_threshold_override is not None else 0.5
+        )
+        self._grounding_min_score = (
+            grounding_min_score_override if grounding_min_score_override is not None else 0.6
         )
         self._checkpointer = checkpointer
         self._draft_model_override = draft_model_override
@@ -189,6 +197,8 @@ class LangGraphRunExecutor:
             model_name=model_name,
             publisher=self._publisher,
             max_revisions=self._max_revisions,
+            risk_review_threshold=self._risk_review_threshold,
+            grounding_min_score=self._grounding_min_score,
             policy_retriever=self._policy_retriever,
             input_guardrail=self._input_guardrail,
             output_guardrail=self._output_guardrail,
@@ -305,19 +315,39 @@ class LangGraphRunExecutor:
             )
         return updated
 
+    async def _load_run_internal(self, run_id: uuid.UUID) -> GovernanceRun | None:
+        internal_getter = getattr(self._run_store, "get_by_id_internal", None)
+        if internal_getter is not None:
+            return await internal_getter(run_id)
+        return await self._run_store.get_by_id(run_id)
+
     async def execute(self, run_id: uuid.UUID) -> GovernanceRun:
         with bind_run_id(str(run_id)):
-            run = await self._run_store.get_by_id(run_id)
+            run = await self._load_run_internal(run_id)
             if run is None:
                 raise ValueError(f"Governance run {run_id} not found")
 
-            # Idempotent duplicate-delivery guard: never re-run finalized or already-paused runs.
-            if run.status in ("completed", "blocked", "waiting_approval"):
+            # Idempotent duplicate-delivery guard: never re-run live/paused/finalized runs.
+            if run.status in ("completed", "blocked", "waiting_approval", "running"):
                 logger.info("Skipping duplicate execution for run status=%s", run.status)
                 return run
 
+            claim_fn = getattr(self._run_store, "claim_for_execution", None)
+            if claim_fn is not None:
+                claimed = await claim_fn(run_id, tenant_id=getattr(run, "tenant_id", "default"))
+                if claimed is None:
+                    refreshed = await self._load_run_internal(run_id)
+                    logger.info(
+                        "Skipping execute: run=%s already claimed (status=%s)",
+                        run_id,
+                        refreshed.status if refreshed is not None else "missing",
+                    )
+                    return refreshed or run
+                run = claimed
+            else:
+                await self._run_store.update_run(run_id, status="running")
+
             logger.info("Executing governance run in namespace=%s", run.namespace)
-            await self._run_store.update_run(run_id, status="running")
             if self._budget_ledger is not None:
                 renew_fn = getattr(self._budget_ledger, "renew_reservation", None)
                 if renew_fn is not None:
@@ -388,16 +418,37 @@ class LangGraphRunExecutor:
         action: Literal["approve", "reject", "revise"],
         reviewer: str,
         feedback: str | None = None,
+        decision_id: uuid.UUID | None = None,
     ) -> GovernanceRun:
         with bind_run_id(str(run_id)):
-            run = await self._run_store.get_by_id(run_id)
+            run = await self._load_run_internal(run_id)
             if run is None:
                 raise ValueError(f"Governance run {run_id} not found")
 
-            # Idempotent duplicate-delivery guard for resume jobs.
-            if run.status in ("completed", "blocked"):
-                logger.info("Skipping duplicate resume for finalized run status=%s", run.status)
+            # Resume requires expected `queued` state after a human decision commit.
+            if run.status != "queued":
+                logger.info(
+                    "Skipping resume for run=%s in unexpected status=%s (expected 'queued')",
+                    run_id,
+                    run.status,
+                )
                 return run
+
+            if decision_id is not None:
+                claim_dec = getattr(self._run_store, "claim_decision_for_resume", None)
+                if claim_dec is not None:
+                    claimed_dec = await claim_dec(
+                        run_id,
+                        decision_id,
+                        tenant_id=getattr(run, "tenant_id", "default"),
+                    )
+                    if claimed_dec is None:
+                        logger.warning(
+                            "Skipping duplicate/stale/mismatched resume decision=%s for run=%s",
+                            decision_id,
+                            run_id,
+                        )
+                        return run
 
             logger.info("Resuming governance run with action=%s reviewer=%s", action, reviewer)
             try:
@@ -409,7 +460,11 @@ class LangGraphRunExecutor:
                             require_present=False,
                             ttl_seconds=self._settings.budget_reservation_ttl_seconds,
                         )
-                await self._run_store.update_run(run_id, status="running")
+                if (
+                    decision_id is None
+                    or getattr(self._run_store, "claim_decision_for_resume", None) is None
+                ):
+                    await self._run_store.update_run(run_id, status="running")
                 await self._publisher.emit(
                     run_id,
                     event_type="run.resumed",

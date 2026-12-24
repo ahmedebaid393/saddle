@@ -86,12 +86,9 @@ class RunStreamService:
         self,
         run_id: uuid.UUID,
         *,
-        tenant_id: str | None = None,
+        tenant_id: str,
     ) -> GovernanceRun:
-        try:
-            run = await self._run_reader.get_by_id(run_id, tenant_id=tenant_id)  # type: ignore[call-arg]
-        except TypeError:
-            run = await self._run_reader.get_by_id(run_id)
+        run = await self._run_reader.get_by_id(run_id, tenant_id=tenant_id)  # type: ignore[call-arg]
         if run is None:
             raise NotFoundError("Governance run not found")
         return run
@@ -101,7 +98,7 @@ class RunStreamService:
         run_id: uuid.UUID,
         *,
         last_event_id: int = 0,
-        tenant_id: str | None = None,
+        tenant_id: str,
     ) -> AsyncIterator[str]:
         run = await self.ensure_run_exists(run_id, tenant_id=tenant_id)
         channel = run_events_channel(run_id)
@@ -124,14 +121,11 @@ class RunStreamService:
             # Re-check run status using a fresh DB read (bypassing SQLAlchemy identity map cache).
             # Only close if the run is currently paused/done (historical waiting_approval from
             # Pass 1 must not close a resumed Pass 2 stream).
-            try:
-                refreshed = await self._run_reader.get_by_id(
-                    run_id,
-                    tenant_id=tenant_id,  # type: ignore[call-arg]
-                    fresh=True,
-                )
-            except TypeError:
-                refreshed = await self._run_reader.get_by_id(run_id)
+            refreshed = await self._run_reader.get_by_id(
+                run_id,
+                tenant_id=tenant_id,  # type: ignore[call-arg]
+                fresh=True,
+            )
             if refreshed is not None and refreshed.status in TERMINAL_RUN_STATUSES:
                 tail = await self._run_reader.list_events_after(run_id, after_id=last_sent_id)
                 for event in tail:

@@ -100,6 +100,8 @@ class GraphRuntimeDeps:
     model_name: str
     publisher: EventEmitterHook | None = None
     max_revisions: int = 3
+    risk_review_threshold: float = 0.5
+    grounding_min_score: float = 0.6
     policy_retriever: PolicyRetrieverHook | None = None
     input_guardrail: InputGuardrailHook | None = None
     output_guardrail: OutputGuardrailHook | None = None
@@ -306,6 +308,24 @@ def build_governance_graph(
             state.get("retrieved_policies", []), MAX_POLICY_CONTEXT_CHARS
         )
         bounded_draft = truncate_text(state.get("draft_response", ""), MAX_DRAFT_CHARS_FOR_JUDGE)
+        proposed_calls = state.get("proposed_tool_calls", [])
+        tool_descriptors = (
+            deps.tool_executor.describe_tools(state["namespace"])
+            if deps.tool_executor is not None
+            else []
+        )
+        descriptor_by_name = {
+            str(d.get("name", "")): d for d in tool_descriptors if isinstance(d, dict)
+        }
+        matched_tool_metadata = [
+            descriptor_by_name[str(call.get("tool_name", ""))]
+            for call in proposed_calls
+            if str(call.get("tool_name", "")) in descriptor_by_name
+        ]
+        high_risk_tools = [
+            str(d["name"]) for d in matched_tool_metadata if d.get("risk_level") == "high"
+        ]
+
         judge_prompt = json.dumps(
             {
                 "tenant_id": tenant_id,
@@ -313,7 +333,8 @@ def build_governance_graph(
                 "input_payload": state.get("input_payload", {}),
                 "retrieved_policies": bounded_policies,
                 "draft_response": bounded_draft,
-                "proposed_tool_calls": state.get("proposed_tool_calls", []),
+                "proposed_tool_calls": proposed_calls,
+                "proposed_tool_metadata": matched_tool_metadata,
                 "l1_output_signals": l1_eval,
             },
             ensure_ascii=False,
@@ -358,7 +379,20 @@ def build_governance_graph(
         elif l1_verdict == "needs_review" and verdict == "allow":
             verdict = "needs_review"
             risk_score = max(risk_score, float(l1_eval.get("risk_score", 0.65)))
-        elif verdict == "allow" and (risk_score >= 0.5 or grounding_score < 0.6):
+
+        # Deterministic high-risk tool HITL gate: LLM judge 'allow' can NEVER bypass it.
+        if high_risk_tools and verdict == "allow":
+            verdict = "needs_review"
+            risk_score = max(risk_score, 0.8)
+            for tool_name in high_risk_tools:
+                code = f"high_risk_tool_requires_hitl:{tool_name}"
+                if code not in violations:
+                    violations.append(code)
+
+        # Profile-configured risk/grounding thresholds
+        if verdict == "allow" and (
+            risk_score >= deps.risk_review_threshold or grounding_score < deps.grounding_min_score
+        ):
             verdict = "needs_review"
 
         metrics = list(state.get("metrics", []))
@@ -463,7 +497,17 @@ def build_governance_graph(
         proposed = state.get("proposed_tool_calls", [])
         advisory_mode = state.get("input_payload", {}).get("_execution_mode") == "advisory"
         if proposed and not advisory_mode and deps.tool_executor is not None:
-            raw_tool_results = await deps.tool_executor.execute_tools(state["namespace"], proposed)
+            hitl_approved = state.get("human_action") == "approve"
+            try:
+                raw_tool_results = await deps.tool_executor.execute_tools(
+                    state["namespace"],
+                    proposed,
+                    hitl_approved=hitl_approved,  # type: ignore[call-arg]
+                )
+            except TypeError:
+                raw_tool_results = await deps.tool_executor.execute_tools(
+                    state["namespace"], proposed
+                )
             tool_results = truncate_json_items(raw_tool_results, MAX_TOOL_RESULT_CHARS)
 
         final_output = {

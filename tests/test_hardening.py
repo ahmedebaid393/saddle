@@ -132,7 +132,10 @@ async def test_sse_reconnect_does_not_stop_on_historical_waiting_approval() -> N
     live = [{"id": 4, "run_id": str(run_id), "event_type": "run.completed", "payload": {}}]
 
     class _Reader:
-        async def get_by_id(self, _rid: uuid.UUID) -> GovernanceRun:
+        async def get_by_id(
+            self, _rid: uuid.UUID, *, tenant_id: str = "default", fresh: bool = False
+        ) -> GovernanceRun:
+            del tenant_id, fresh
             return run
 
         async def list_events_after(self, _rid: uuid.UUID, after_id: int = 0) -> list[RunEvent]:
@@ -148,7 +151,7 @@ async def test_sse_reconnect_does_not_stop_on_historical_waiting_approval() -> N
             yield _it()
 
     stream_service = RunStreamService(run_reader=_Reader(), subscriber=_Sub())
-    frames = [f async for f in stream_service.stream(run_id, last_event_id=0)]
+    frames = [f async for f in stream_service.stream(run_id, last_event_id=0, tenant_id="default")]
     assert len(frames) == 4
     assert "event: run.completed" in frames[-1]
 

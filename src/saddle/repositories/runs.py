@@ -2,11 +2,11 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from saddle.db.models import GovernanceRun, HumanDecision, RunEvent
+from saddle.db.models import GovernanceRun, HumanDecision, OutboxJob, RunEvent
 from saddle.exceptions import ConflictError, NotFoundError
 
 
@@ -18,12 +18,25 @@ class RunRepository:
         self,
         run_id: uuid.UUID,
         *,
-        tenant_id: str | None = None,
+        tenant_id: str,
         fresh: bool = False,
     ) -> GovernanceRun | None:
+        stmt = select(GovernanceRun).where(
+            GovernanceRun.id == run_id,
+            GovernanceRun.tenant_id == tenant_id,
+        )
+        if fresh:
+            stmt = stmt.execution_options(populate_existing=True)
+        return await self._db.scalar(stmt)
+
+    async def get_by_id_internal(
+        self,
+        run_id: uuid.UUID,
+        *,
+        fresh: bool = False,
+    ) -> GovernanceRun | None:
+        """Internal worker lookup by primary key (never exposed to untrusted API callers)."""
         stmt = select(GovernanceRun).where(GovernanceRun.id == run_id)
-        if tenant_id is not None:
-            stmt = stmt.where(GovernanceRun.tenant_id == tenant_id)
         if fresh:
             stmt = stmt.execution_options(populate_existing=True)
         return await self._db.scalar(stmt)
@@ -32,17 +45,99 @@ class RunRepository:
         self,
         run_id: uuid.UUID,
         *,
+        tenant_id: str,
+    ) -> GovernanceRun | None:
+        stmt = (
+            select(GovernanceRun)
+            .where(
+                GovernanceRun.id == run_id,
+                GovernanceRun.tenant_id == tenant_id,
+            )
+            .with_for_update()
+        )
+        return await self._db.scalar(stmt)
+
+    async def claim_for_execution(
+        self,
+        run_id: uuid.UUID,
+        *,
         tenant_id: str | None = None,
     ) -> GovernanceRun | None:
-        stmt = select(GovernanceRun).where(GovernanceRun.id == run_id).with_for_update()
+        """Atomically transition a run from `queued` -> `running` so only one worker claims it."""
+        conditions = [
+            GovernanceRun.id == run_id,
+            GovernanceRun.status == "queued",
+        ]
         if tenant_id is not None:
-            stmt = stmt.where(GovernanceRun.tenant_id == tenant_id)
-        return await self._db.scalar(stmt)
+            conditions.append(GovernanceRun.tenant_id == tenant_id)
+        stmt = (
+            update(GovernanceRun)
+            .where(*conditions)
+            .values(status="running", updated_at=datetime.now(UTC))
+            .returning(GovernanceRun)
+        )
+        claimed = await self._db.scalar(stmt)
+        if claimed is None:
+            await self._db.rollback()
+            return None
+        await self._db.commit()
+        await self._db.refresh(claimed)
+        return claimed
+
+    async def claim_decision_for_resume(
+        self,
+        run_id: uuid.UUID,
+        decision_id: uuid.UUID,
+        *,
+        tenant_id: str,
+    ) -> HumanDecision | None:
+        """Atomically verify & consume a pending decision for a queued HITL resume.
+
+        Guarantees:
+          - `run` belongs to `tenant_id` and is currently in `queued` state.
+          - `decision.run_id == run_id` and `decision.consumed_at IS NULL`.
+          - `decision` is the latest pending decision for `run_id`.
+          - Transitions `run.status` -> `running` and stamps `decision.consumed_at` atomically.
+        """
+        run = await self.get_by_id_for_update(run_id, tenant_id=tenant_id)
+        if run is None or run.status != "queued":
+            await self._db.rollback()
+            return None
+
+        decision = await self._db.scalar(
+            select(HumanDecision)
+            .where(
+                HumanDecision.id == decision_id,
+                HumanDecision.run_id == run_id,
+            )
+            .with_for_update()
+        )
+        if decision is None or decision.consumed_at is not None:
+            await self._db.rollback()
+            return None
+
+        latest_decision_id = await self._db.scalar(
+            select(HumanDecision.id)
+            .where(HumanDecision.run_id == run_id)
+            .order_by(HumanDecision.created_at.desc(), HumanDecision.id.desc())
+            .limit(1)
+        )
+        if latest_decision_id != decision_id:
+            await self._db.rollback()
+            return None
+
+        now = datetime.now(UTC)
+        decision.consumed_at = now
+        run.status = "running"
+        run.updated_at = now
+        await self._db.commit()
+        await self._db.refresh(decision)
+        return decision
 
     async def list_runs(
         self,
         *,
-        tenant_id: str = "default",
+        tenant_id: str,
         namespace: str | None = None,
         status: str | None = None,
         limit: int = 50,
@@ -63,7 +158,7 @@ class RunRepository:
         self,
         idempotency_key: str,
         *,
-        tenant_id: str = "default",
+        tenant_id: str,
     ) -> GovernanceRun | None:
         stmt = select(GovernanceRun).where(
             GovernanceRun.tenant_id == tenant_id,
@@ -78,6 +173,7 @@ class RunRepository:
         event_type: str,
         event_payload: dict[str, Any],
         node_name: str | None = None,
+        enqueue_outbox: bool = True,
     ) -> GovernanceRun:
         self._db.add(run)
         await self._db.flush()
@@ -89,6 +185,15 @@ class RunRepository:
                 payload=event_payload,
             )
         )
+        if enqueue_outbox:
+            self._db.add(
+                OutboxJob(
+                    job_type="execute_run",
+                    dedup_key=f"run:{run.id}",
+                    run_id=run.id,
+                    status="pending",
+                )
+            )
         try:
             await self._db.commit()
         except IntegrityError as exc:
@@ -129,7 +234,7 @@ class RunRepository:
         estimated_cost_usd: float | None = None,
         latency_ms: int | None = None,
     ) -> GovernanceRun:
-        run = await self.get_by_id(run_id)
+        run = await self.get_by_id_internal(run_id)
         if run is None:
             raise NotFoundError(f"Governance run {run_id} not found")
 
@@ -171,8 +276,9 @@ class RunRepository:
         decision: HumanDecision,
         *,
         event_payload: dict[str, Any],
+        enqueue_outbox: bool = True,
     ) -> HumanDecision:
-        run = await self.get_by_id(decision.run_id)
+        run = await self.get_by_id_internal(decision.run_id)
         if run is not None:
             run.status = "queued"
         self._db.add(decision)
@@ -185,6 +291,16 @@ class RunRepository:
                 payload={"decision_id": str(decision.id), **event_payload},
             )
         )
+        if enqueue_outbox:
+            self._db.add(
+                OutboxJob(
+                    job_type="resume_run",
+                    dedup_key=f"resume:{decision.run_id}:{decision.id}",
+                    run_id=decision.run_id,
+                    decision_id=decision.id,
+                    status="pending",
+                )
+            )
         await self._db.commit()
         await self._db.refresh(decision)
         return decision
@@ -202,6 +318,37 @@ class RunRepository:
 
     async def delete(self, run: GovernanceRun) -> None:
         await self._db.delete(run)
+        await self._db.commit()
+
+    async def list_pending_outbox(self, *, limit: int = 50) -> list[OutboxJob]:
+        stmt = (
+            select(OutboxJob)
+            .where(OutboxJob.status == "pending")
+            .order_by(OutboxJob.created_at.asc())
+            .limit(limit)
+        )
+        return list((await self._db.scalars(stmt)).all())
+
+    async def mark_outbox_dispatched(self, job_id: object) -> None:
+        now = datetime.now(UTC)
+        await self._db.execute(
+            update(OutboxJob)
+            .where(OutboxJob.id == job_id)
+            .values(status="dispatched", dispatched_at=now, updated_at=now)
+        )
+        await self._db.commit()
+
+    async def mark_outbox_failed(self, job_id: object, error: str) -> None:
+        now = datetime.now(UTC)
+        await self._db.execute(
+            update(OutboxJob)
+            .where(OutboxJob.id == job_id)
+            .values(
+                attempts=OutboxJob.attempts + 1,
+                last_error=error[:1000],
+                updated_at=now,
+            )
+        )
         await self._db.commit()
 
     async def get_monthly_spend_usd(self, *, tenant_id: str, namespace: str) -> float:

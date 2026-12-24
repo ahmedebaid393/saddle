@@ -21,16 +21,22 @@ class _InMemoryPolicyRepo:
         self.docs: dict[uuid.UUID, PolicyDocument] = {}
         self.chunks: list[tuple[uuid.UUID, str, int, str, list[float]]] = []
 
-    async def get_by_id(self, policy_id: uuid.UUID) -> PolicyDocument | None:
-        return self.docs.get(policy_id)
+    async def get_by_id(
+        self, policy_id: uuid.UUID, *, tenant_id: str = "default"
+    ) -> PolicyDocument | None:
+        doc = self.docs.get(policy_id)
+        if doc is None or doc.tenant_id != tenant_id:
+            return None
+        return doc
 
     async def list_documents(
         self,
         *,
+        tenant_id: str = "default",
         namespace: str | None = None,
         status: str | None = None,
     ) -> list[PolicyDocument]:
-        result = list(self.docs.values())
+        result = [d for d in self.docs.values() if d.tenant_id == tenant_id]
         if namespace is not None:
             result = [d for d in result if d.namespace == namespace]
         if status is not None:
@@ -57,11 +63,12 @@ class _InMemoryPolicyRepo:
         query_embedding: list[float],
         *,
         limit: int = 5,
+        tenant_id: str = "default",
     ) -> list[dict[str, Any]]:
         scored: list[dict[str, Any]] = []
         for doc_id, ns, idx, content, vec in self.chunks:
             doc = self.docs[doc_id]
-            if ns != namespace or doc.status != "active":
+            if doc.tenant_id != tenant_id or ns != namespace or doc.status != "active":
                 continue
             sim = cosine_similarity(query_embedding, vec)
             scored.append(
@@ -81,9 +88,11 @@ class _InMemoryPolicyRepo:
         policy_id: uuid.UUID,
         *,
         new_status: str,
+        tenant_id: str = "default",
         supersede_ids: list[uuid.UUID] | None = None,
     ) -> PolicyDocument:
         doc = self.docs[policy_id]
+        assert doc.tenant_id == tenant_id
         for old_id in supersede_ids or []:
             old = self.docs.get(old_id)
             if old is not None and old.namespace == doc.namespace and old.status == "active":

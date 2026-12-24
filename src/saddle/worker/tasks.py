@@ -26,6 +26,8 @@ from saddle.tools import create_default_tool_registry
 from saddle.tools.webhook import build_webhook_tool_definition
 from saddle.worker.events import RedisEventBus, RunEventPublisher
 from saddle.worker.executor import LangGraphRunExecutor
+from saddle.worker.outbox import OutboxDispatcher
+from saddle.worker.queue import ArqJobQueue
 
 logger = logging.getLogger(__name__)
 
@@ -97,7 +99,7 @@ async def _build_executor_for_run(
             checkpointer=checkpointer,
         )
 
-    run = await run_repo.get_by_id(run_id)
+    run = await run_repo.get_by_id_internal(run_id)
     tenant_id = run.tenant_id if run is not None else "default"
     namespace = run.namespace if run is not None else "support"
 
@@ -109,6 +111,8 @@ async def _build_executor_for_run(
     profile_repo = PolicyProfileRepository(session)
     profile = await profile_repo.get_by_namespace(namespace, tenant_id=tenant_id)
     max_revisions_override = profile.max_revisions if profile is not None else None
+    risk_review_threshold_override = profile.risk_review_threshold if profile is not None else None
+    grounding_min_score_override = profile.grounding_min_score if profile is not None else None
     if profile is not None and profile.rules:
         output_guardrail = Layer1OutputGuardrail(
             embedder=embedder,
@@ -156,6 +160,8 @@ async def _build_executor_for_run(
         tool_executor=tool_registry,
         encryption_key=encryption_key,
         max_revisions_override=max_revisions_override,
+        risk_review_threshold_override=risk_review_threshold_override,
+        grounding_min_score_override=grounding_min_score_override,
         budget_ledger=BudgetReservationRepository(session),
     )
 
@@ -184,6 +190,11 @@ async def resume_governance_run(
         decision = await run_repo.get_decision(parsed_decision_id)
         if decision is None:
             raise ValueError(f"HumanDecision {parsed_decision_id} not found")
+        if decision.run_id != parsed_run_id:
+            raise ValueError(
+                f"HumanDecision {parsed_decision_id} belongs to run {decision.run_id}, "
+                f"not {parsed_run_id}"
+            )
 
         executor = await _build_executor_for_run(ctx, session, parsed_run_id)
         updated = await executor.resume(
@@ -191,14 +202,29 @@ async def resume_governance_run(
             action=decision.action,  # type: ignore[arg-type]
             reviewer=decision.reviewer,
             feedback=decision.feedback,
+            decision_id=parsed_decision_id,
         )
         return {"run_id": str(updated.id), "status": updated.status, "verdict": updated.verdict}
+
+
+async def dispatch_pending_outbox(ctx: dict[str, Any]) -> dict[str, int]:
+    """Retry any pending transactional outbox jobs that failed immediate Redis enqueue."""
+    settings = ctx["settings"]
+    session_factory = ctx["session_factory"]
+    queue = ArqJobQueue(settings.redis_url)
+    try:
+        async with session_factory() as session:
+            dispatcher = OutboxDispatcher(RunRepository(session), queue)
+            dispatched, failed = await dispatcher.dispatch_pending()
+            return {"dispatched": dispatched, "failed": failed}
+    finally:
+        await queue.close()
 
 
 class WorkerSettings:
     """ARQ worker entrypoint: `uv run arq saddle.worker.WorkerSettings`."""
 
-    functions = [execute_governance_run, resume_governance_run]
+    functions = [execute_governance_run, resume_governance_run, dispatch_pending_outbox]
     on_startup = startup
     on_shutdown = shutdown
     redis_settings = RedisSettings.from_dsn(get_settings().redis_url)

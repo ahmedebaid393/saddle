@@ -83,14 +83,9 @@ class PolicyService:
         # Find semantically similar active policies across all chunks of the candidate document
         candidate_matches: dict[str, dict[str, Any]] = {}
         for vec in embeddings:
-            try:
-                matches = await self._policy_repo.search_active_chunks(
-                    payload.namespace, vec, limit=5, tenant_id=tenant_id
-                )
-            except TypeError:
-                matches = await self._policy_repo.search_active_chunks(
-                    payload.namespace, vec, limit=5
-                )
+            matches = await self._policy_repo.search_active_chunks(
+                payload.namespace, vec, limit=5, tenant_id=tenant_id
+            )
             for match in matches:
                 if float(match.get("similarity", 0.0)) < self._similarity_threshold:
                     continue
@@ -144,12 +139,9 @@ class PolicyService:
         namespace: str | None = None,
         status: str | None = None,
     ) -> list[PolicyResponse]:
-        try:
-            docs = await self._policy_repo.list_documents(
-                tenant_id=tenant_id, namespace=namespace, status=status
-            )
-        except TypeError:
-            docs = await self._policy_repo.list_documents(namespace=namespace, status=status)
+        docs = await self._policy_repo.list_documents(
+            tenant_id=tenant_id, namespace=namespace, status=status
+        )
         return [PolicyResponse.model_validate(doc) for doc in docs]
 
     async def resolve(
@@ -159,10 +151,7 @@ class PolicyService:
         *,
         tenant_id: str = "default",
     ) -> PolicyResponse:
-        try:
-            doc = await self._policy_repo.get_by_id(policy_id, tenant_id=tenant_id)
-        except TypeError:
-            doc = await self._policy_repo.get_by_id(policy_id)
+        doc = await self._policy_repo.get_by_id(policy_id, tenant_id=tenant_id)
         if doc is None:
             raise NotFoundError("Policy document not found")
 
@@ -172,21 +161,15 @@ class PolicyService:
             )
 
         if payload.action == "ignore":
-            try:
-                updated = await self._policy_repo.resolve_conflict(
-                    policy_id, new_status="rejected", tenant_id=tenant_id
-                )
-            except TypeError:
-                updated = await self._policy_repo.resolve_conflict(policy_id, new_status="rejected")
+            updated = await self._policy_repo.resolve_conflict(
+                policy_id, new_status="rejected", tenant_id=tenant_id
+            )
             return PolicyResponse.model_validate(updated)
 
         if payload.action == "keep_both":
-            try:
-                updated = await self._policy_repo.resolve_conflict(
-                    policy_id, new_status="active", tenant_id=tenant_id
-                )
-            except TypeError:
-                updated = await self._policy_repo.resolve_conflict(policy_id, new_status="active")
+            updated = await self._policy_repo.resolve_conflict(
+                policy_id, new_status="active", tenant_id=tenant_id
+            )
             return PolicyResponse.model_validate(updated)
 
         # action == "replace": soft-archive conflicting active policies as superseded
@@ -200,17 +183,10 @@ class PolicyService:
                 except ValueError:
                     continue
 
-        try:
-            updated = await self._policy_repo.resolve_conflict(
-                policy_id,
-                new_status="active",
-                supersede_ids=supersede_ids,
-                tenant_id=tenant_id,
-            )
-        except TypeError:
-            updated = await self._policy_repo.resolve_conflict(
-                policy_id,
-                new_status="active",
-                supersede_ids=supersede_ids,
-            )
+        updated = await self._policy_repo.resolve_conflict(
+            policy_id,
+            new_status="active",
+            supersede_ids=supersede_ids,
+            tenant_id=tenant_id,
+        )
         return PolicyResponse.model_validate(updated)

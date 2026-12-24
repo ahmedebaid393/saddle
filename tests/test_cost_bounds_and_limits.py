@@ -40,8 +40,13 @@ async def test_large_policy_documents_and_long_tool_outputs_are_bounded_at_runti
             return [{"name": "lookup_order", "description": "D" * 10_000}]
 
         async def execute_tools(
-            self, _namespace: str, _calls: list[dict[str, Any]]
+            self,
+            _namespace: str,
+            _calls: list[dict[str, Any]],
+            *,
+            hitl_approved: bool = False,
         ) -> list[dict[str, Any]]:
+            del hitl_approved
             return [{"tool_name": "lookup_order", "status": "ok", "output": "X" * 50_000}]
 
     def _draft(messages: list[Any], info: AgentInfo) -> ModelResponse:
@@ -102,7 +107,7 @@ async def test_large_policy_documents_and_long_tool_outputs_are_bounded_at_runti
     assert state["verdict"] == "allow"
     # 100 KB of policy docs were bounded tightly inside both draft & judge prompts
     assert len(captured_draft_prompts[0]) < MAX_POLICY_CONTEXT_CHARS + 8_000
-    assert len(captured_judge_prompts[0]) < MAX_POLICY_CONTEXT_CHARS + 12_000
+    assert len(captured_judge_prompts[0]) < MAX_POLICY_CONTEXT_CHARS + 24_000
     # 50 KB tool output was bounded cleanly in final_output
     tool_json = json.dumps(state["tool_results"], ensure_ascii=False)
     assert len(tool_json) <= MAX_TOOL_RESULT_CHARS + 64

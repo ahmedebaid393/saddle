@@ -20,6 +20,7 @@ async def test_support_tools_lookup_and_refund() -> None:
                 "arguments": {"order_id": "ORD-1001", "amount_usd": 25.0, "reason": "Damaged box"},
             },
         ],
+        hitl_approved=True,
     )
 
     assert results[0]["success"] is True
@@ -65,6 +66,7 @@ async def test_eng_ops_fetch_github_issue_with_mock_transport_and_flag_toggle() 
                     },
                 },
             ],
+            hitl_approved=True,
         )
 
     assert results[0]["success"] is True

@@ -1,4 +1,5 @@
 import json
+import logging
 import uuid
 
 from saddle.db.models import GovernanceRun, HumanDecision
@@ -18,7 +19,10 @@ from saddle.schemas.runs import (
     RunResponse,
 )
 from saddle.security import sanitize_payload_pii
+from saddle.worker.outbox import OutboxDispatcher
 from saddle.worker.queue import JobQueue
+
+logger = logging.getLogger(__name__)
 
 
 class RunService:
@@ -51,10 +55,7 @@ class RunService:
         self._default_llm_model = default_llm_model
 
     async def _get_by_idempotency(self, key: str, tenant_id: str) -> GovernanceRun | None:
-        try:
-            return await self._run_repo.get_by_idempotency_key(key, tenant_id=tenant_id)
-        except TypeError:
-            return await self._run_repo.get_by_idempotency_key(key)
+        return await self._run_repo.get_by_idempotency_key(key, tenant_id=tenant_id)
 
     async def _get_run_scoped(
         self, run_id: uuid.UUID, tenant_id: str, *, for_update: bool = False
@@ -64,10 +65,20 @@ class RunService:
             if for_update
             else self._run_repo.get_by_id
         )
+        return await getter(run_id, tenant_id=tenant_id)
+
+    async def _dispatch_outbox_best_effort(self, *, run_id: uuid.UUID, kind: str) -> None:
+        if self._job_queue is None:
+            return
+        if hasattr(self._run_repo, "list_pending_outbox"):
+            dispatcher = OutboxDispatcher(self._run_repo, self._job_queue)
+            await dispatcher.dispatch_pending()
+            return
         try:
-            return await getter(run_id, tenant_id=tenant_id)
-        except TypeError:
-            return await getter(run_id)
+            if kind == "run":
+                await self._job_queue.enqueue_run(run_id)
+        except Exception as exc:
+            logger.warning("Immediate enqueue failed for run=%s (will retry): %s", run_id, exc)
 
     async def create_run(
         self,
@@ -98,12 +109,9 @@ class RunService:
         resolved_provider: TrackedProvider = self._default_llm_provider
         resolved_model = self._default_llm_model
         if payload.provider_config_id is not None:
-            try:
-                provider = await self._provider_repo.get_by_id(
-                    payload.provider_config_id, tenant_id=tenant_id
-                )
-            except TypeError:
-                provider = await self._provider_repo.get_by_id(payload.provider_config_id)
+            provider = await self._provider_repo.get_by_id(
+                payload.provider_config_id, tenant_id=tenant_id
+            )
             if provider is None:
                 raise NotFoundError("Provider config not found")
             resolved_provider = provider.provider  # type: ignore[assignment]
@@ -111,10 +119,7 @@ class RunService:
         else:
             default_getter = getattr(self._provider_repo, "get_default", None)
             if default_getter is not None:
-                try:
-                    default_prov = await default_getter(tenant_id=tenant_id)
-                except TypeError:
-                    default_prov = await default_getter()
+                default_prov = await default_getter(tenant_id=tenant_id)
                 if default_prov is not None:
                     resolved_provider = default_prov.provider  # type: ignore[assignment]
                     resolved_model = default_prov.model
@@ -201,7 +206,7 @@ class RunService:
                 raise
 
         if self._job_queue is not None:
-            await self._job_queue.enqueue_run(created.id)
+            await self._dispatch_outbox_best_effort(run_id=created.id, kind="run")
 
         return RunResponse.model_validate(created)
 
@@ -286,6 +291,18 @@ class RunService:
             },
         )
         if self._job_queue is not None:
-            await self._job_queue.enqueue_resume(run_id, created.id)
+            if hasattr(self._run_repo, "list_pending_outbox"):
+                dispatcher = OutboxDispatcher(self._run_repo, self._job_queue)
+                await dispatcher.dispatch_pending()
+            else:
+                try:
+                    await self._job_queue.enqueue_resume(run_id, created.id)
+                except Exception as exc:
+                    logger.warning(
+                        "Immediate resume enqueue failed for run=%s decision=%s: %s",
+                        run_id,
+                        created.id,
+                        exc,
+                    )
 
         return HumanDecisionResponse.model_validate(created)

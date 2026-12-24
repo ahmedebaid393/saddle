@@ -26,7 +26,10 @@ class _InMemoryRunRepo:
         self.decisions: dict[uuid.UUID, HumanDecision] = {}
         self._seq = 0
 
-    async def get_by_id(self, run_id: uuid.UUID) -> GovernanceRun | None:
+    async def get_by_id(
+        self, run_id: uuid.UUID, *, tenant_id: str | None = None, fresh: bool = False
+    ) -> GovernanceRun | None:
+        del tenant_id, fresh
         return self.runs.get(run_id)
 
     async def create_with_event(
@@ -238,6 +241,7 @@ async def test_hitl_interrupt_revise_then_approve_executes_tool() -> None:
     assert draft_attempts == 1
 
     # Human requests a revision with feedback -> re-enters draft -> pauses again for approval
+    run_repo.runs[created.id].status = "queued"
     revised = await executor.resume(
         created.id,
         action="revise",
@@ -250,6 +254,7 @@ async def test_hitl_interrupt_revise_then_approve_executes_tool() -> None:
     assert seen_feedback == ["Cap refund to $50"]
 
     # Human approves revised draft -> executes issue_refund tool and completes
+    run_repo.runs[created.id].status = "queued"
     approved = await executor.resume(
         created.id,
         action="approve",
@@ -304,6 +309,7 @@ async def test_hitl_reject_blocks_run() -> None:
     paused = await executor.execute(created.id)
     assert paused.status == "waiting_approval"
 
+    run_repo.runs[created.id].status = "queued"
     rejected = await executor.resume(
         created.id,
         action="reject",
