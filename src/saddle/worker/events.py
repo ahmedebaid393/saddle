@@ -53,6 +53,12 @@ class RunEventPublisher:
         self._store = store
         self._bus = bus
 
+    async def publish_existing(self, event: RunEvent) -> None:
+        """Broadcast an already-persisted RunEvent to the live event bus without re-inserting."""
+        if self._bus is not None:
+            serialized = json.dumps(serialize_run_event(event))
+            await self._bus.publish(run_events_channel(event.run_id), serialized)
+
     async def emit(
         self,
         run_id: uuid.UUID,
@@ -67,7 +73,5 @@ class RunEventPublisher:
             payload=payload or {},
             node_name=node_name,
         )
-        if self._bus is not None:
-            serialized = json.dumps(serialize_run_event(event))
-            await self._bus.publish(run_events_channel(run_id), serialized)
+        await self.publish_existing(event)
         return event

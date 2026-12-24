@@ -1196,6 +1196,8 @@ async def test_live_postgres_legacy_null_interrupt_migration_and_fail_closed_rec
 @pytest.mark.integration
 async def test_live_postgres_pre_claim_no_interrupt_cas_race() -> None:
     """Two-worker race: stale worker hitting pre-claim no-interrupt branch cannot clobber state."""
+    import json
+
     from langgraph.checkpoint.memory import MemorySaver
     from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
     from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -1279,6 +1281,15 @@ async def test_live_postgres_pre_claim_no_interrupt_cas_race() -> None:
         stale_read_done = asyncio.Event()
         winner_claimed = asyncio.Event()
         empty_checkpointer = MemorySaver()
+        stale_published: list[tuple[str, str]] = []
+        unclaimed_published: list[tuple[str, str]] = []
+
+        class _RecordingBus:
+            def __init__(self, target: list[tuple[str, str]]) -> None:
+                self._target = target
+
+            async def publish(self, channel: str, message: str) -> None:
+                self._target.append((channel, message))
 
         async def _stale_worker() -> GovernanceRun:
             async with local_session_factory() as s:
@@ -1295,7 +1306,7 @@ async def test_live_postgres_pre_claim_no_interrupt_cas_race() -> None:
                 executor = LangGraphRunExecutor(
                     run_store=repo,  # type: ignore[arg-type]
                     provider_store=object(),  # type: ignore[arg-type]
-                    publisher=RunEventPublisher(store=repo),  # type: ignore[arg-type]
+                    publisher=RunEventPublisher(store=repo, bus=_RecordingBus(stale_published)),  # type: ignore[arg-type]
                     settings=settings,
                     checkpointer=empty_checkpointer,
                     draft_model_override=FunctionModel(_draft_fn),
@@ -1328,10 +1339,12 @@ async def test_live_postgres_pre_claim_no_interrupt_cas_race() -> None:
 
         stale_out, _ = await asyncio.gather(_stale_worker(), _winning_worker())
 
-        # Winner's running state, lease, and pending_decision_id MUST be intact!
+        # Winner's running state, lease, and pending_decision_id MUST be intact,
+        # and stale worker MUST NOT have broadcast any live event!
         assert stale_out.status == "running"
         assert stale_out.lease_owner == "w-winner-1"
         assert stale_out.pending_decision_id == race_dec_id
+        assert stale_published == []
 
         async with local_session_factory() as s:
             repo = RunRepository(s)
@@ -1346,22 +1359,24 @@ async def test_live_postgres_pre_claim_no_interrupt_cas_race() -> None:
                 clear_lease=True,
                 expected_lease_owner="w-winner-1",
             )
-            actual, did_fail = await repo.fail_queued_run_if_unclaimed(
+            actual, did_fail, failed_ev = await repo.fail_queued_run_if_unclaimed(
                 race_run_id,
                 tenant_id=tenant_id,
                 reason="stale check",
                 decision_id=race_dec_id,
             )
             assert did_fail is False
+            assert failed_ev is None
             assert actual is not None and actual.status == "completed"
 
         # Truly queued, unclaimed, unleased run with no active interrupt DOES fail atomically
+        # and broadcasts the exact single persisted `run.failed` event to the live bus.
         async with local_session_factory() as s:
             repo = RunRepository(s)
             executor = LangGraphRunExecutor(
                 run_store=repo,  # type: ignore[arg-type]
                 provider_store=object(),  # type: ignore[arg-type]
-                publisher=RunEventPublisher(store=repo),  # type: ignore[arg-type]
+                publisher=RunEventPublisher(store=repo, bus=_RecordingBus(unclaimed_published)),  # type: ignore[arg-type]
                 settings=settings,
                 checkpointer=empty_checkpointer,
                 draft_model_override=FunctionModel(_draft_fn),
@@ -1379,10 +1394,22 @@ async def test_live_postgres_pre_claim_no_interrupt_cas_race() -> None:
             assert out.status == "failed"
             assert out.lease_owner is None
             events = await repo.list_events(unclaimed_run_id)
-            assert any(
-                e.event_type == "run.failed"
-                and e.payload.get("reason_code") == "legacy_decision_missing_interrupt_id"
+            failed_rows = [
+                e
                 for e in events
+                if e.event_type == "run.failed"
+                and e.payload.get("reason_code") == "legacy_decision_missing_interrupt_id"
+            ]
+            assert len(failed_rows) == 1
+            assert len(unclaimed_published) == 1
+            channel, raw_msg = unclaimed_published[0]
+            assert str(unclaimed_run_id) in channel
+            published_payload = json.loads(raw_msg)
+            assert published_payload["id"] == failed_rows[0].id
+            assert published_payload["event_type"] == "run.failed"
+            assert (
+                published_payload["payload"]["reason_code"]
+                == "legacy_decision_missing_interrupt_id"
             )
     finally:
         async with local_session_factory() as s:

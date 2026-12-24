@@ -800,7 +800,7 @@ class LangGraphRunExecutor:
                     )
                     fail_cas_fn = getattr(self._run_store, "fail_queued_run_if_unclaimed", None)
                     if fail_cas_fn is not None:
-                        actual_run, did_fail = await fail_cas_fn(
+                        actual_run, did_fail, failed_event = await fail_cas_fn(
                             run_id,
                             tenant_id=getattr(run, "tenant_id", "default"),
                             reason=reason,
@@ -808,7 +808,9 @@ class LangGraphRunExecutor:
                             reason_code="legacy_decision_missing_interrupt_id",
                             node_name="hitl_gate",
                         )
-                        if not did_fail:
+                        if did_fail and failed_event is not None:
+                            await self._publisher.publish_existing(failed_event)
+                        else:
                             logger.info(
                                 "Skipping pre-claim fail-closed for run=%s; state already "
                                 "advanced to status=%s",

@@ -472,12 +472,13 @@ class RunRepository:
         decision_id: uuid.UUID | None = None,
         reason_code: str = "legacy_decision_missing_interrupt_id",
         node_name: str = "hitl_gate",
-    ) -> tuple[GovernanceRun | None, bool]:
+    ) -> tuple[GovernanceRun | None, bool, RunEvent | None]:
         """Atomically fail a run ONLY if it is still queued, unclaimed, and unleased.
 
-        Persists the `run.failed` event in the same transaction. If another worker has
-        already claimed, leased, or advanced the run, nothing is mutated and the actual
-        current run state is returned with `did_fail=False`.
+        Persists the `run.failed` event in the same transaction and returns it so the
+        caller can broadcast the exact persisted event to the live event bus after commit.
+        If another worker has already claimed, leased, or advanced the run, nothing is
+        mutated and `(actual_run, False, None)` is returned.
         """
         now = datetime.now(UTC)
         run = await self._db.scalar(
@@ -500,28 +501,28 @@ class RunRepository:
         if run is None:
             await self._db.rollback()
             actual = await self.get_by_id(run_id, tenant_id=tenant_id, fresh=True)
-            return actual, False
+            return actual, False, None
 
         run.status = "failed"
         run.lease_owner = None
         run.lease_expires_at = None
         run.final_output = {"error": reason}
         run.updated_at = now
-        self._db.add(
-            RunEvent(
-                run_id=run.id,
-                event_type="run.failed",
-                node_name=node_name,
-                payload={
-                    "error": reason,
-                    "decision_id": str(decision_id) if decision_id else None,
-                    "reason_code": reason_code,
-                },
-            )
+        event = RunEvent(
+            run_id=run.id,
+            event_type="run.failed",
+            node_name=node_name,
+            payload={
+                "error": reason,
+                "decision_id": str(decision_id) if decision_id else None,
+                "reason_code": reason_code,
+            },
         )
+        self._db.add(event)
         await self._db.commit()
         await self._db.refresh(run)
-        return run, True
+        await self._db.refresh(event)
+        return run, True, event
 
     async def list_runs(
         self,
