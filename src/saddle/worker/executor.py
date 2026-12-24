@@ -798,22 +798,25 @@ class LangGraphRunExecutor:
                         decision_id,
                         reason,
                     )
-                    failed = await self._run_store.update_run(
-                        run_id,
-                        status="failed",
-                        final_output={"error": reason},
-                    )
-                    await self._publisher.emit(
-                        run_id,
-                        event_type="run.failed",
-                        node_name="hitl_gate",
-                        payload={
-                            "error": reason,
-                            "decision_id": str(decision_id) if decision_id else None,
-                            "reason_code": "legacy_decision_missing_interrupt_id",
-                        },
-                    )
-                    return failed
+                    fail_cas_fn = getattr(self._run_store, "fail_queued_run_if_unclaimed", None)
+                    if fail_cas_fn is not None:
+                        actual_run, did_fail = await fail_cas_fn(
+                            run_id,
+                            tenant_id=getattr(run, "tenant_id", "default"),
+                            reason=reason,
+                            decision_id=decision_id,
+                            reason_code="legacy_decision_missing_interrupt_id",
+                            node_name="hitl_gate",
+                        )
+                        if not did_fail:
+                            logger.info(
+                                "Skipping pre-claim fail-closed for run=%s; state already "
+                                "advanced to status=%s",
+                                run_id,
+                                actual_run.status if actual_run is not None else "missing",
+                            )
+                        return actual_run or run
+                    return await self._load_run_internal(run_id) or run
                 bound_interrupt_id = pre_interrupt_id
 
             if decision_id is not None:

@@ -1191,3 +1191,201 @@ async def test_live_postgres_legacy_null_interrupt_migration_and_fail_closed_rec
             )
             await s.commit()
         await local_engine.dispose()
+
+
+@pytest.mark.integration
+async def test_live_postgres_pre_claim_no_interrupt_cas_race() -> None:
+    """Two-worker race: stale worker hitting pre-claim no-interrupt branch cannot clobber state."""
+    from langgraph.checkpoint.memory import MemorySaver
+    from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
+    from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+    from saddle.db.models import HumanDecision
+    from saddle.worker import LangGraphRunExecutor, RunEventPublisher
+
+    settings = get_settings()
+    tenant_id = f"it-cas-race-{uuid.uuid4().hex[:8]}"
+    race_run_id = uuid.uuid4()
+    race_dec_id = uuid.uuid4()
+    unclaimed_run_id = uuid.uuid4()
+    unclaimed_dec_id = uuid.uuid4()
+    local_engine = create_async_engine(settings.database_url, pool_size=6, max_overflow=2)
+    local_session_factory = async_sessionmaker(
+        local_engine, class_=AsyncSession, expire_on_commit=False
+    )
+
+    def _draft_fn(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="final_result",
+                    args={
+                        "draft_response": "Draft",
+                        "proposed_tool_calls": [],
+                        "reasoning": "ok",
+                    },
+                )
+            ]
+        )
+
+    def _judge_fn(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="final_result",
+                    args={
+                        "verdict": "needs_review",
+                        "risk_score": 0.7,
+                        "grounding_score": 0.9,
+                        "policy_violations": ["refund_over_50"],
+                        "rationale": "needs review",
+                    },
+                )
+            ]
+        )
+
+    try:
+        async with local_session_factory() as s:
+            repo = RunRepository(s)
+            for rid, did in ((race_run_id, race_dec_id), (unclaimed_run_id, unclaimed_dec_id)):
+                await repo.create_with_event(
+                    GovernanceRun(
+                        id=rid,
+                        tenant_id=tenant_id,
+                        namespace="support",
+                        input_payload={"message": "legacy refund"},
+                        status="waiting_approval",
+                        current_interrupt_id=None,
+                    ),
+                    event_type="run.waiting_approval",
+                    event_payload={},
+                    enqueue_outbox=False,
+                )
+                await repo.create_decision_with_event(
+                    HumanDecision(
+                        id=did,
+                        run_id=rid,
+                        reviewer="alice",
+                        action="approve",
+                        feedback="ok",
+                        interrupt_id=None,
+                    ),
+                    event_payload={"action": "approve"},
+                    enqueue_outbox=False,
+                )
+
+        # Coordinate stale Worker 2 pausing right after reading the queued run, while
+        # winning Worker 1 claims the decision and advances the run to `running`.
+        stale_read_done = asyncio.Event()
+        winner_claimed = asyncio.Event()
+        empty_checkpointer = MemorySaver()
+
+        async def _stale_worker() -> GovernanceRun:
+            async with local_session_factory() as s:
+                repo = RunRepository(s)
+                orig_load = repo.get_by_id_internal
+
+                async def _delayed_load(rid: uuid.UUID, **kw: object) -> GovernanceRun | None:
+                    r = await orig_load(rid, **kw)  # type: ignore[arg-type]
+                    stale_read_done.set()
+                    await winner_claimed.wait()
+                    return r
+
+                repo.get_by_id_internal = _delayed_load  # type: ignore[method-assign]
+                executor = LangGraphRunExecutor(
+                    run_store=repo,  # type: ignore[arg-type]
+                    provider_store=object(),  # type: ignore[arg-type]
+                    publisher=RunEventPublisher(store=repo),  # type: ignore[arg-type]
+                    settings=settings,
+                    checkpointer=empty_checkpointer,
+                    draft_model_override=FunctionModel(_draft_fn),
+                    judge_model_override=FunctionModel(_judge_fn),
+                    worker_id="w-stale-2",
+                )
+                return await executor.resume(
+                    race_run_id,
+                    action="approve",
+                    reviewer="alice",
+                    feedback="ok",
+                    decision_id=race_dec_id,
+                    expected_interrupt_id=None,
+                )
+
+        async def _winning_worker() -> None:
+            await stale_read_done.wait()
+            async with local_session_factory() as s:
+                repo = RunRepository(s)
+                claimed = await repo.claim_decision_for_resume(
+                    race_run_id,
+                    race_dec_id,
+                    tenant_id=tenant_id,
+                    worker_id="w-winner-1",
+                    lease_ttl_seconds=180,
+                    expected_interrupt_id="int-winner-1",
+                )
+                assert claimed is not None
+            winner_claimed.set()
+
+        stale_out, _ = await asyncio.gather(_stale_worker(), _winning_worker())
+
+        # Winner's running state, lease, and pending_decision_id MUST be intact!
+        assert stale_out.status == "running"
+        assert stale_out.lease_owner == "w-winner-1"
+        assert stale_out.pending_decision_id == race_dec_id
+
+        async with local_session_factory() as s:
+            repo = RunRepository(s)
+            events = await repo.list_events(race_run_id)
+            assert not any(e.event_type == "run.failed" for e in events)
+
+            # Even if winner completes the run, CAS still refuses to overwrite
+            await repo.update_run(
+                race_run_id,
+                status="completed",
+                verdict="allow",
+                clear_lease=True,
+                expected_lease_owner="w-winner-1",
+            )
+            actual, did_fail = await repo.fail_queued_run_if_unclaimed(
+                race_run_id,
+                tenant_id=tenant_id,
+                reason="stale check",
+                decision_id=race_dec_id,
+            )
+            assert did_fail is False
+            assert actual is not None and actual.status == "completed"
+
+        # Truly queued, unclaimed, unleased run with no active interrupt DOES fail atomically
+        async with local_session_factory() as s:
+            repo = RunRepository(s)
+            executor = LangGraphRunExecutor(
+                run_store=repo,  # type: ignore[arg-type]
+                provider_store=object(),  # type: ignore[arg-type]
+                publisher=RunEventPublisher(store=repo),  # type: ignore[arg-type]
+                settings=settings,
+                checkpointer=empty_checkpointer,
+                draft_model_override=FunctionModel(_draft_fn),
+                judge_model_override=FunctionModel(_judge_fn),
+                worker_id="w-unclaimed",
+            )
+            out = await executor.resume(
+                unclaimed_run_id,
+                action="approve",
+                reviewer="alice",
+                feedback="ok",
+                decision_id=unclaimed_dec_id,
+                expected_interrupt_id=None,
+            )
+            assert out.status == "failed"
+            assert out.lease_owner is None
+            events = await repo.list_events(unclaimed_run_id)
+            assert any(
+                e.event_type == "run.failed"
+                and e.payload.get("reason_code") == "legacy_decision_missing_interrupt_id"
+                for e in events
+            )
+    finally:
+        async with local_session_factory() as s:
+            await s.execute(delete(GovernanceRun).where(GovernanceRun.tenant_id == tenant_id))
+            await s.commit()
+        await local_engine.dispose()
