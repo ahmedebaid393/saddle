@@ -167,11 +167,28 @@ class RunStreamService:
                     continue
 
                 parsed = json.loads(raw)
-                event_id = int(parsed.get("id", 0))
-                if event_id <= last_sent_id:
+                incoming_id = int(parsed.get("id", 0))
+                if incoming_id <= last_sent_id:
                     continue
 
-                last_sent_id = event_id
+                # Drain any newly persisted DB events BEFORE emitting the live Pub/Sub
+                # message so missed Pub/Sub events are emitted in ascending ID order and
+                # `last_sent_id` never jumps past unemitted persisted events.
+                missed = await self._run_reader.list_events_after(run_id, after_id=last_sent_id)
+                for event in sorted(missed, key=lambda e: int(e.id)):
+                    replayed_id = int(event.id)
+                    if replayed_id <= last_sent_id:
+                        continue
+                    last_sent_id = replayed_id
+                    serialized = serialize_run_event(event)
+                    yield format_sse_frame(serialized)
+                    if serialized.get("event_type") in TERMINAL_EVENT_TYPES:
+                        return
+
+                if incoming_id <= last_sent_id:
+                    continue
+
+                last_sent_id = incoming_id
                 yield format_sse_frame(parsed)
                 if parsed.get("event_type") in TERMINAL_EVENT_TYPES:
                     return

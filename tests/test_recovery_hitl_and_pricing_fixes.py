@@ -1144,3 +1144,63 @@ async def test_active_owner_exception_still_fails_releases_budget_and_emits_fail
     assert run.status == "failed"
     assert budget_released is True
     assert any(e.event_type == "run.failed" for e in events)
+
+
+async def test_sse_live_pubsub_drains_missed_persisted_events_in_order_without_duplicates() -> None:
+    """Missed Pub/Sub event followed by newer live (non-terminal & terminal) Pub/Sub events."""
+    import json
+    from contextlib import asynccontextmanager
+
+    from saddle.services.streaming import RunStreamService
+    from saddle.worker.events import serialize_run_event
+
+    run_id = uuid.uuid4()
+    now = datetime.now(UTC)
+    run = GovernanceRun(
+        id=run_id,
+        tenant_id="acme",
+        namespace="support",
+        input_payload={"message": "hi"},
+        status="running",
+        revision_count=0,
+        created_at=now,
+        updated_at=now,
+    )
+    ev1 = RunEvent(id=1, run_id=run_id, event_type="run.queued", payload={}, created_at=now)
+    ev2 = RunEvent(id=2, run_id=run_id, event_type="node.started", payload={}, created_at=now)
+    ev3 = RunEvent(id=3, run_id=run_id, event_type="node.completed", payload={}, created_at=now)
+    ev4 = RunEvent(id=4, run_id=run_id, event_type="node.started", payload={}, created_at=now)
+    ev5 = RunEvent(id=5, run_id=run_id, event_type="run.completed", payload={}, created_at=now)
+    stored_events = [ev1]
+
+    class _FakeReader:
+        async def get_by_id(self, _rid: uuid.UUID, **_kw: Any) -> GovernanceRun:
+            return run
+
+        async def list_events_after(self, _rid: uuid.UUID, after_id: int = 0) -> list[RunEvent]:
+            return [e for e in stored_events if e.id > after_id]
+
+    class _GapSubscriber:
+        @asynccontextmanager
+        async def subscribe(self, _channel: str) -> Any:
+            async def _gen() -> Any:
+                # Scenario 1: ev2 missed Pub/Sub, ev3 arrives live -> must emit 2 then 3
+                stored_events.extend([ev2, ev3])
+                yield json.dumps(serialize_run_event(ev3))
+                # Scenario 3: ev2 arrives late via Pub/Sub -> must be deduplicated!
+                yield json.dumps(serialize_run_event(ev2))
+                # Scenario 2: ev4 missed Pub/Sub, terminal ev5 arrives live -> must emit 4 then 5
+                stored_events.extend([ev4, ev5])
+                run.status = "completed"
+                yield json.dumps(serialize_run_event(ev5))
+
+            yield _gen()
+
+    service = RunStreamService(
+        run_reader=_FakeReader(),  # type: ignore[arg-type]
+        subscriber=_GapSubscriber(),  # type: ignore[arg-type]
+    )
+    frames = [frame async for frame in service.stream(run_id, last_event_id=0, tenant_id="acme")]
+    ids = [int(f.splitlines()[0].split(": ")[1]) for f in frames]
+    assert ids == [1, 2, 3, 4, 5]
+    assert "event: run.completed" in frames[-1]
