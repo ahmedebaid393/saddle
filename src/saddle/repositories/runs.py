@@ -324,15 +324,19 @@ class RunRepository:
         worker_id: str = "worker",
         lease_ttl_seconds: int = DEFAULT_LEASE_TTL_SECONDS,
         max_attempts: int = DEFAULT_MAX_EXECUTION_ATTEMPTS,
+        expected_interrupt_id: str | None = None,
     ) -> HumanDecision | None:
-        """Atomically verify & consume a pending decision and acquire a worker lease.
+        """Atomically verify, bind (for fresh legacy decisions), consume, and lease a resume.
 
         Guarantees:
-          - `run` belongs to `tenant_id` and is currently in `queued` state.
-          - `decision.run_id == run_id` and `decision.consumed_at IS NULL`.
-          - `decision` is the latest pending decision for `run_id`.
-          - Transitions `run.status` -> `running`, sets lease ownership, and stamps
-            `decision.consumed_at` in one atomic transaction.
+          - `run` belongs to `tenant_id` and is eligible for fresh resume or exact recovery.
+          - `decision.run_id == run_id` and is the latest eligible decision for `run_id`.
+          - Existing `interrupt_id` bindings on both `run` and `decision` are validated.
+          - For fresh legacy decisions with NULL interrupt IDs, `expected_interrupt_id`
+            (extracted from the active LangGraph checkpoint before claiming) is bound onto
+            both `run.current_interrupt_id` and `decision.interrupt_id` in the SAME atomic
+            transaction as `decision.consumed_at`, `run.pending_decision_id`, and lease ownership.
+          - Already-consumed legacy decisions with NULL `interrupt_id` fail closed explicitly.
         """
         now = datetime.now(UTC)
         run = await self.get_by_id_for_update(run_id, tenant_id=tenant_id)
@@ -429,6 +433,22 @@ class RunRepository:
             await self._db.commit()
             return None
 
+        if expected_interrupt_id is not None:
+            if decision.interrupt_id is not None and decision.interrupt_id != expected_interrupt_id:
+                await self._db.rollback()
+                return None
+            if (
+                run.current_interrupt_id is not None
+                and run.current_interrupt_id != expected_interrupt_id
+            ):
+                await self._db.rollback()
+                return None
+            if is_fresh_resume:
+                if run.current_interrupt_id is None:
+                    run.current_interrupt_id = expected_interrupt_id
+                if decision.interrupt_id is None:
+                    decision.interrupt_id = expected_interrupt_id
+
         if decision.consumed_at is None:
             decision.consumed_at = now
         if is_reclaim_same_decision:
@@ -442,56 +462,6 @@ class RunRepository:
         await self._db.commit()
         await self._db.refresh(decision)
         return decision
-
-    async def bind_decision_interrupt(
-        self,
-        run_id: uuid.UUID,
-        decision_id: uuid.UUID,
-        interrupt_id: str,
-        *,
-        expected_lease_owner: str | None = None,
-    ) -> None:
-        """Bind a legacy fresh decision and its run to the active checkpoint interrupt_id."""
-        now = datetime.now(UTC)
-        if expected_lease_owner is not None:
-            run = await self._db.scalar(
-                select(GovernanceRun)
-                .where(
-                    GovernanceRun.id == run_id,
-                    GovernanceRun.status == "running",
-                    GovernanceRun.lease_owner == expected_lease_owner,
-                    GovernanceRun.lease_expires_at.is_not(None),
-                    GovernanceRun.lease_expires_at > now,
-                )
-                .with_for_update()
-            )
-            if run is None:
-                await self._db.rollback()
-                raise ConflictError(
-                    f"Run {run_id} lease is no longer active or owned by worker "
-                    f"'{expected_lease_owner}'"
-                )
-        else:
-            run = await self.get_by_id_internal(run_id)
-            if run is None:
-                raise NotFoundError(f"Governance run {run_id} not found")
-
-        decision = await self._db.scalar(
-            select(HumanDecision)
-            .where(
-                HumanDecision.id == decision_id,
-                HumanDecision.run_id == run_id,
-            )
-            .with_for_update()
-        )
-        if decision is None:
-            await self._db.rollback()
-            raise NotFoundError(f"HumanDecision {decision_id} not found for run {run_id}")
-
-        run.current_interrupt_id = interrupt_id
-        decision.interrupt_id = interrupt_id
-        run.updated_at = now
-        await self._db.commit()
 
     async def list_runs(
         self,

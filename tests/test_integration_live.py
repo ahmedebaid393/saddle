@@ -993,7 +993,61 @@ async def test_live_postgres_legacy_null_interrupt_migration_and_fail_closed_rec
                 event_payload={"action": "approve"},
                 enqueue_outbox=False,
             )
-            out = await executor.resume(
+
+        # Concurrent workers race to atomically bind+consume the fresh legacy decision
+        async def _try_atomic_claim(wid: str) -> bool:
+            async with local_session_factory() as s:
+                r = RunRepository(s)
+                d = await r.claim_decision_for_resume(
+                    legacy_wait_run_id,
+                    legacy_wait_dec_id,
+                    tenant_id=tenant_id,
+                    worker_id=wid,
+                    lease_ttl_seconds=60,
+                    expected_interrupt_id=expected_int_id,
+                )
+                return d is not None
+
+        claim_results = await asyncio.gather(
+            _try_atomic_claim("w-race-1"), _try_atomic_claim("w-race-2")
+        )
+        assert claim_results.count(True) == 1
+        assert claim_results.count(False) == 1
+
+        # Verify ALL fields were committed atomically in the single claim transaction
+        async with local_session_factory() as s:
+            repo = RunRepository(s)
+            mid_run = await repo.get_by_id(legacy_wait_run_id, tenant_id=tenant_id, fresh=True)
+            mid_dec = await repo.get_decision(legacy_wait_dec_id)
+            assert mid_run is not None and mid_dec is not None
+            assert mid_run.status == "running"
+            assert mid_run.current_interrupt_id == expected_int_id
+            assert mid_run.pending_decision_id == legacy_wait_dec_id
+            assert mid_run.lease_owner in ("w-race-1", "w-race-2")
+            assert mid_run.lease_expires_at is not None
+            assert mid_dec.interrupt_id == expected_int_id
+            assert mid_dec.consumed_at is not None
+
+            # Simulate worker crash immediately after atomic claim, BEFORE graph resume
+            await s.execute(
+                update(GovernanceRun)
+                .where(GovernanceRun.id == legacy_wait_run_id)
+                .values(lease_expires_at=datetime.now(UTC) - timedelta(seconds=10))
+            )
+            await s.commit()
+
+            # Recovery worker succeeds using the exact original decision & interrupt
+            executor_rec = LangGraphRunExecutor(
+                run_store=repo,  # type: ignore[arg-type]
+                provider_store=object(),  # type: ignore[arg-type]
+                publisher=RunEventPublisher(store=repo),  # type: ignore[arg-type]
+                settings=settings,
+                checkpointer=checkpointer,
+                draft_model_override=FunctionModel(_draft_fn),
+                judge_model_override=FunctionModel(_judge_fn),
+                worker_id="w-legacy-bind-recovery",
+            )
+            out = await executor_rec.resume(
                 legacy_wait_run_id,
                 action="approve",
                 reviewer="bob",

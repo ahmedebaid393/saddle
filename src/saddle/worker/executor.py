@@ -759,7 +759,63 @@ class LangGraphRunExecutor:
                 return run
 
             is_recovery_resume = decision_id is not None and run.pending_decision_id == decision_id
-            bound_interrupt_id = expected_interrupt_id
+            bound_interrupt_id = expected_interrupt_id or getattr(run, "current_interrupt_id", None)
+            lease_lost_event = asyncio.Event()
+            prebuilt_graph: Any = None
+            config = {"configurable": {"thread_id": str(run_id)}}
+
+            # For a fresh legacy decision with no recorded interrupt_id, read and validate
+            # the active LangGraph checkpoint BEFORE claiming/consuming the decision so that
+            # interrupt binding, consumption, pending_decision_id, and lease ownership commit
+            # together in ONE atomic database transaction.
+            if (
+                not is_recovery_resume
+                and bound_interrupt_id is None
+                and self._checkpointer is not None
+            ):
+                draft_model, judge_model, provider_label, model_name = await self._resolve_models(
+                    run
+                )
+                prebuilt_graph = self._build_graph(
+                    run_id=run_id,
+                    draft_model=draft_model,
+                    judge_model=judge_model,
+                    provider_label=provider_label,
+                    model_name=model_name,
+                    lease_lost_event=lease_lost_event,
+                )
+                pre_snapshot = await prebuilt_graph.aget_state(config)
+                pre_interrupts = getattr(pre_snapshot, "interrupts", None) or ()
+                pre_interrupt_id = _extract_interrupt_id(pre_interrupts)
+                if pre_interrupt_id is None:
+                    reason = (
+                        "Unrecoverable legacy HITL resume: checkpoint has no active "
+                        "interrupt_id; refusing to consume decision"
+                    )
+                    logger.error(
+                        "Run %s failed closed before claiming decision=%s: %s",
+                        run_id,
+                        decision_id,
+                        reason,
+                    )
+                    failed = await self._run_store.update_run(
+                        run_id,
+                        status="failed",
+                        final_output={"error": reason},
+                    )
+                    await self._publisher.emit(
+                        run_id,
+                        event_type="run.failed",
+                        node_name="hitl_gate",
+                        payload={
+                            "error": reason,
+                            "decision_id": str(decision_id) if decision_id else None,
+                            "reason_code": "legacy_decision_missing_interrupt_id",
+                        },
+                    )
+                    return failed
+                bound_interrupt_id = pre_interrupt_id
+
             if decision_id is not None:
                 claim_dec = getattr(self._run_store, "claim_decision_for_resume", None)
                 if claim_dec is not None:
@@ -773,6 +829,7 @@ class LangGraphRunExecutor:
                             max_attempts=getattr(
                                 self._settings, "worker_max_execution_attempts", 3
                             ),
+                            expected_interrupt_id=bound_interrupt_id,
                         )
                     except TypeError:
                         claimed_dec = await claim_dec(
@@ -786,7 +843,7 @@ class LangGraphRunExecutor:
                             decision_id,
                             run_id,
                         )
-                        return run
+                        return await self._load_run_internal(run_id) or run
                     if bound_interrupt_id is None:
                         bound_interrupt_id = getattr(claimed_dec, "interrupt_id", None)
             if bound_interrupt_id is None:
@@ -814,66 +871,56 @@ class LangGraphRunExecutor:
                     payload={"action": action, "reviewer": reviewer},
                 )
 
-                lease_lost_event = asyncio.Event()
-                draft_model, judge_model, provider_label, model_name = await self._resolve_models(
-                    run
-                )
-                graph = self._build_graph(
-                    run_id=run_id,
-                    draft_model=draft_model,
-                    judge_model=judge_model,
-                    provider_label=provider_label,
-                    model_name=model_name,
-                    lease_lost_event=lease_lost_event,
-                )
-                config = {"configurable": {"thread_id": str(run_id)}}
+                if prebuilt_graph is not None:
+                    graph = prebuilt_graph
+                else:
+                    (
+                        draft_model,
+                        judge_model,
+                        provider_label,
+                        model_name,
+                    ) = await self._resolve_models(run)
+                    graph = self._build_graph(
+                        run_id=run_id,
+                        draft_model=draft_model,
+                        judge_model=judge_model,
+                        provider_label=provider_label,
+                        model_name=model_name,
+                        lease_lost_event=lease_lost_event,
+                    )
                 if self._checkpointer is not None:
                     snapshot = await graph.aget_state(config)
                     active_interrupts = getattr(snapshot, "interrupts", None) or ()
                     if active_interrupts:
                         active_interrupt_id = _extract_interrupt_id(active_interrupts)
-                        if bound_interrupt_id is None:
-                            if is_recovery_resume or active_interrupt_id is None:
-                                reason = (
-                                    "Unrecoverable legacy HITL resume: original interrupt_id "
-                                    "is missing; refusing to apply decision to active checkpoint"
-                                )
-                                logger.error(
-                                    "Run %s failed closed on resume decision=%s: %s",
-                                    run_id,
-                                    decision_id,
-                                    reason,
-                                )
-                                failed = await self._update_run_owned(
-                                    run_id,
-                                    status="failed",
-                                    final_output={"error": reason},
-                                )
-                                await self._publisher.emit(
-                                    run_id,
-                                    event_type="run.failed",
-                                    node_name="hitl_gate",
-                                    payload={
-                                        "error": reason,
-                                        "decision_id": str(decision_id) if decision_id else None,
-                                        "reason_code": "legacy_decision_missing_interrupt_id",
-                                    },
-                                )
-                                return failed
-                            if decision_id is not None:
-                                bind_fn = getattr(self._run_store, "bind_decision_interrupt", None)
-                                if bind_fn is not None:
-                                    await bind_fn(
-                                        run_id,
-                                        decision_id,
-                                        active_interrupt_id,
-                                        expected_lease_owner=self._worker_id,
-                                    )
-                            bound_interrupt_id = active_interrupt_id
-                        elif (
-                            active_interrupt_id is not None
-                            and active_interrupt_id != bound_interrupt_id
-                        ):
+                        if bound_interrupt_id is None or active_interrupt_id is None:
+                            reason = (
+                                "Unrecoverable legacy HITL resume: original interrupt_id "
+                                "is missing; refusing to apply decision to active checkpoint"
+                            )
+                            logger.error(
+                                "Run %s failed closed on resume decision=%s: %s",
+                                run_id,
+                                decision_id,
+                                reason,
+                            )
+                            failed = await self._update_run_owned(
+                                run_id,
+                                status="failed",
+                                final_output={"error": reason},
+                            )
+                            await self._publisher.emit(
+                                run_id,
+                                event_type="run.failed",
+                                node_name="hitl_gate",
+                                payload={
+                                    "error": reason,
+                                    "decision_id": str(decision_id) if decision_id else None,
+                                    "reason_code": "legacy_decision_missing_interrupt_id",
+                                },
+                            )
+                            return failed
+                        if active_interrupt_id != bound_interrupt_id:
                             logger.warning(
                                 "Checkpoint for run=%s already advanced past interrupt=%s to "
                                 "interrupt=%s; reconciling waiting_approval without re-applying "
