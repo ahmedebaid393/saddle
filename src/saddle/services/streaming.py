@@ -134,6 +134,34 @@ class RunStreamService:
 
             async for raw in live_messages:
                 if not raw:
+                    missed = await self._run_reader.list_events_after(run_id, after_id=last_sent_id)
+                    for event in missed:
+                        event_id = int(event.id)
+                        if event_id <= last_sent_id:
+                            continue
+                        last_sent_id = event_id
+                        serialized = serialize_run_event(event)
+                        yield format_sse_frame(serialized)
+                        if serialized.get("event_type") in TERMINAL_EVENT_TYPES:
+                            return
+
+                    refreshed = await self._run_reader.get_by_id(
+                        run_id,
+                        tenant_id=tenant_id,  # type: ignore[call-arg]
+                        fresh=True,
+                    )
+                    if refreshed is not None and refreshed.status in TERMINAL_RUN_STATUSES:
+                        tail = await self._run_reader.list_events_after(
+                            run_id, after_id=last_sent_id
+                        )
+                        for event in tail:
+                            event_id = int(event.id)
+                            if event_id <= last_sent_id:
+                                continue
+                            last_sent_id = event_id
+                            yield format_sse_frame(serialize_run_event(event))
+                        return
+
                     yield ": keepalive\n\n"
                     await asyncio.sleep(0)
                     continue

@@ -1416,3 +1416,260 @@ async def test_live_postgres_pre_claim_no_interrupt_cas_race() -> None:
             await s.execute(delete(GovernanceRun).where(GovernanceRun.tenant_id == tenant_id))
             await s.commit()
         await local_engine.dispose()
+
+
+@pytest.mark.integration
+async def test_live_postgres_reaper_and_legacy_claim_broadcast_and_stale_exception_fencing() -> (
+    None
+):
+    """Real Postgres + Redis tests for committed event broadcasts and stale exception fencing."""
+    import json
+
+    from sqlalchemy import select
+
+    from saddle.db.models import BudgetReservation, HumanDecision
+    from saddle.exceptions import ConflictError
+    from saddle.repositories.budgets import BudgetReservationRepository
+    from saddle.worker import LangGraphRunExecutor, RunEventPublisher
+    from saddle.worker.tasks import recover_expired_leases
+
+    settings = get_settings()
+    tenant_id = f"it-bcast-{uuid.uuid4().hex[:8]}"
+    requeue_run_id = uuid.uuid4()
+    side_effect_run_id = uuid.uuid4()
+    legacy_run_id = uuid.uuid4()
+    legacy_dec_id = uuid.uuid4()
+    stale_run_id = uuid.uuid4()
+    local_engine = create_async_engine(settings.database_url, pool_size=6, max_overflow=2)
+    local_session_factory = async_sessionmaker(
+        local_engine, class_=AsyncSession, expire_on_commit=False
+    )
+
+    published: list[tuple[str, str]] = []
+
+    class _RecordingBus:
+        async def publish(self, channel: str, message: str) -> None:
+            published.append((channel, message))
+
+    try:
+        now = datetime.now(UTC)
+        async with local_session_factory() as s:
+            repo = RunRepository(s)
+            # 1. Expired lease for requeue + expired side-effect lease for fail
+            await repo.create_with_event(
+                GovernanceRun(
+                    id=requeue_run_id,
+                    tenant_id=tenant_id,
+                    namespace="support",
+                    input_payload={"message": "requeue me"},
+                    status="running",
+                    lease_owner="dead-1",
+                    lease_expires_at=now - timedelta(seconds=30),
+                    execution_attempts=0,
+                    side_effect_in_progress=False,
+                ),
+                event_type="run.started",
+                event_payload={},
+                enqueue_outbox=False,
+            )
+            await repo.create_with_event(
+                GovernanceRun(
+                    id=side_effect_run_id,
+                    tenant_id=tenant_id,
+                    namespace="support",
+                    input_payload={"message": "side effect"},
+                    status="running",
+                    lease_owner="dead-2",
+                    lease_expires_at=now - timedelta(seconds=30),
+                    execution_attempts=0,
+                    side_effect_in_progress=True,
+                ),
+                event_type="run.started",
+                event_payload={},
+                enqueue_outbox=False,
+            )
+            # 2. Legacy already-consumed decision with NULL interrupt_id
+            await repo.create_with_event(
+                GovernanceRun(
+                    id=legacy_run_id,
+                    tenant_id=tenant_id,
+                    namespace="support",
+                    input_payload={"message": "legacy"},
+                    status="running",
+                    lease_owner="dead-3",
+                    lease_expires_at=now - timedelta(seconds=30),
+                ),
+                event_type="run.started",
+                event_payload={},
+                enqueue_outbox=False,
+            )
+            s.add(
+                HumanDecision(
+                    id=legacy_dec_id,
+                    run_id=legacy_run_id,
+                    reviewer="alice",
+                    action="approve",
+                    interrupt_id=None,
+                    consumed_at=now - timedelta(seconds=60),
+                )
+            )
+            await s.flush()
+            await s.execute(
+                update(GovernanceRun)
+                .where(GovernanceRun.id == legacy_run_id)
+                .values(pending_decision_id=legacy_dec_id)
+            )
+            await s.commit()
+
+        # Run recover_expired_leases -> broadcasts BOTH requeue & fail committed events!
+        res = await recover_expired_leases(
+            {
+                "settings": settings,
+                "session_factory": local_session_factory,
+                "event_bus": _RecordingBus(),
+            }
+        )
+        assert res["requeued"] >= 1
+        assert res["failed"] >= 1
+
+        requeue_msgs = [
+            json.loads(m)
+            for ch, m in published
+            if str(requeue_run_id) in ch and json.loads(m)["event_type"] == "run.lease_requeued"
+        ]
+        fail_msgs = [
+            json.loads(m)
+            for ch, m in published
+            if str(side_effect_run_id) in ch and json.loads(m)["event_type"] == "run.failed"
+        ]
+        assert len(requeue_msgs) == 1
+        assert len(fail_msgs) == 1
+
+        # Verify no duplicate DB events and exact ID match
+        async with local_session_factory() as s:
+            repo = RunRepository(s)
+            rq_evs = [
+                e
+                for e in await repo.list_events(requeue_run_id)
+                if e.event_type == "run.lease_requeued"
+            ]
+            fl_evs = [
+                e
+                for e in await repo.list_events(side_effect_run_id)
+                if e.event_type == "run.failed"
+            ]
+            assert len(rq_evs) == 1 and rq_evs[0].id == requeue_msgs[0]["id"]
+            assert len(fl_evs) == 1 and fl_evs[0].id == fail_msgs[0]["id"]
+
+        # Legacy claim_decision_for_resume fail-closed branch broadcasts exact committed event
+        published.clear()
+        async with local_session_factory() as s:
+            repo = RunRepository(s)
+            executor = LangGraphRunExecutor(
+                run_store=repo,  # type: ignore[arg-type]
+                provider_store=object(),  # type: ignore[arg-type]
+                publisher=RunEventPublisher(store=repo, bus=_RecordingBus()),  # type: ignore[arg-type]
+                settings=settings,
+                worker_id="w-legacy-check",
+            )
+            out = await executor.resume(
+                legacy_run_id,
+                action="approve",
+                reviewer="alice",
+                decision_id=legacy_dec_id,
+                expected_interrupt_id=None,
+            )
+            assert out.status == "failed"
+            leg_evs = [
+                e for e in await repo.list_events(legacy_run_id) if e.event_type == "run.failed"
+            ]
+            assert len(leg_evs) == 1
+            leg_msgs = [json.loads(m) for ch, m in published if str(legacy_run_id) in ch]
+            assert len(leg_msgs) == 1
+            assert leg_msgs[0]["id"] == leg_evs[0].id
+            assert leg_msgs[0]["payload"]["reason_code"] == "legacy_decision_missing_interrupt_id"
+
+        # Live Postgres stale worker execute() exception keeps winner's state + budget intact!
+        published.clear()
+        async with local_session_factory() as s:
+            repo = RunRepository(s)
+            b_repo = BudgetReservationRepository(s)
+            await repo.create_with_event(
+                GovernanceRun(
+                    id=stale_run_id,
+                    tenant_id=tenant_id,
+                    namespace="support",
+                    input_payload={"message": "stale fence test"},
+                    status="queued",
+                ),
+                event_type="run.queued",
+                event_payload={},
+                enqueue_outbox=False,
+            )
+            await b_repo.reserve_for_run(
+                tenant_id=tenant_id,
+                namespace="support",
+                run_id=stale_run_id,
+                estimated_usd=2.50,
+                monthly_budget_usd=100.0,
+            )
+
+        async with local_session_factory() as s:
+            repo = RunRepository(s)
+            b_repo = BudgetReservationRepository(s)
+
+            class _GraphThatLosesLeaseThenCrashes:
+                async def aget_state(self, _cfg: object) -> None:
+                    return None
+
+                async def ainvoke(self, *_a: object, **_kw: object) -> dict[str, object]:
+                    async with local_session_factory() as s2:
+                        await s2.execute(
+                            update(GovernanceRun)
+                            .where(GovernanceRun.id == stale_run_id)
+                            .values(
+                                lease_owner="winning-worker",
+                                lease_expires_at=datetime.now(UTC) + timedelta(seconds=180),
+                            )
+                        )
+                        await s2.commit()
+                    raise RuntimeError("downstream error after lease loss")
+
+            executor = LangGraphRunExecutor(
+                run_store=repo,  # type: ignore[arg-type]
+                provider_store=object(),  # type: ignore[arg-type]
+                publisher=RunEventPublisher(store=repo, bus=_RecordingBus()),  # type: ignore[arg-type]
+                settings=settings,
+                draft_model_override=object(),  # type: ignore[arg-type]
+                judge_model_override=object(),  # type: ignore[arg-type]
+                budget_ledger=b_repo,
+                worker_id="stale-worker",
+            )
+            executor._build_graph = lambda **_kw: _GraphThatLosesLeaseThenCrashes()  # type: ignore[method-assign]
+            with pytest.raises(ConflictError):
+                await executor.execute(stale_run_id)
+
+        async with local_session_factory() as s:
+            repo = RunRepository(s)
+            final_run = await repo.get_by_id(stale_run_id, tenant_id=tenant_id, fresh=True)
+            assert final_run is not None
+            assert final_run.status == "running"
+            assert final_run.lease_owner == "winning-worker"
+            res_row = await s.scalar(
+                select(BudgetReservation).where(BudgetReservation.run_id == stale_run_id)
+            )
+            assert res_row is not None and res_row.status == "reserved"
+            evs = await repo.list_events(stale_run_id)
+            assert not any(e.event_type == "run.failed" for e in evs)
+            assert not any(
+                str(stale_run_id) in ch and json.loads(m)["event_type"] == "run.failed"
+                for ch, m in published
+            )
+    finally:
+        async with local_session_factory() as s:
+            await s.execute(
+                delete(BudgetReservation).where(BudgetReservation.run_id == stale_run_id)
+            )
+            await s.execute(delete(GovernanceRun).where(GovernanceRun.tenant_id == tenant_id))
+            await s.commit()
+        await local_engine.dispose()

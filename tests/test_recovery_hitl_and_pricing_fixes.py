@@ -737,3 +737,410 @@ async def test_revise_crash_before_waiting_persistence_does_not_reapply_to_next_
     assert final.status == "completed"
     assert final.verdict == "allow"
     assert final.current_interrupt_id is None
+
+
+# ---------------------------------------------------------------------------
+# Durable SSE Delivery (keepalive DB catch-up, dedup, terminal closure)
+# ---------------------------------------------------------------------------
+async def test_sse_keepalive_recovers_missed_pubsub_events_and_closes_on_terminal() -> None:
+    from contextlib import asynccontextmanager
+
+    from saddle.services.streaming import RunStreamService
+
+    run_id = uuid.uuid4()
+    now = datetime.now(UTC)
+    run = GovernanceRun(
+        id=run_id,
+        tenant_id="acme",
+        namespace="support",
+        input_payload={"message": "hi"},
+        status="running",
+        revision_count=0,
+        created_at=now,
+        updated_at=now,
+    )
+    stored_events = [
+        RunEvent(id=1, run_id=run_id, event_type="run.queued", payload={}, created_at=now),
+    ]
+
+    class _FakeReader:
+        async def get_by_id(self, _rid: uuid.UUID, **_kw: Any) -> GovernanceRun:
+            return run
+
+        async def list_events_after(self, _rid: uuid.UUID, after_id: int = 0) -> list[RunEvent]:
+            return [e for e in stored_events if e.id > after_id]
+
+    class _MissedPubSubSubscriber:
+        @asynccontextmanager
+        async def subscribe(self, _channel: str) -> Any:
+            async def _gen() -> Any:
+                # Simulate missed Pub/Sub: events persisted to DB while subscriber only ticks
+                stored_events.append(
+                    RunEvent(
+                        id=2,
+                        run_id=run_id,
+                        event_type="node.completed",
+                        node_name="draft",
+                        payload={},
+                        created_at=now,
+                    )
+                )
+                stored_events.append(
+                    RunEvent(
+                        id=3,
+                        run_id=run_id,
+                        event_type="run.failed",
+                        node_name="lease_reaper",
+                        payload={"error": "expired"},
+                        created_at=now,
+                    )
+                )
+                run.status = "failed"
+                yield ""  # keepalive tick triggers DB catch-up & terminal closure
+                yield ""  # must never be reached
+
+            yield _gen()
+
+    service = RunStreamService(
+        run_reader=_FakeReader(),  # type: ignore[arg-type]
+        subscriber=_MissedPubSubSubscriber(),  # type: ignore[arg-type]
+    )
+    frames = [frame async for frame in service.stream(run_id, last_event_id=0, tenant_id="acme")]
+    assert len(frames) == 3
+    assert "id: 1\nevent: run.queued" in frames[0]
+    assert "id: 2\nevent: node.completed" in frames[1]
+    assert "id: 3\nevent: run.failed" in frames[2]
+
+
+async def test_sse_keepalive_deduplicates_pubsub_and_replayed_events() -> None:
+    import json
+    from contextlib import asynccontextmanager
+
+    from saddle.services.streaming import RunStreamService
+    from saddle.worker.events import serialize_run_event
+
+    run_id = uuid.uuid4()
+    now = datetime.now(UTC)
+    run = GovernanceRun(
+        id=run_id,
+        tenant_id="acme",
+        namespace="support",
+        input_payload={"message": "hi"},
+        status="running",
+        revision_count=0,
+        created_at=now,
+        updated_at=now,
+    )
+    ev1 = RunEvent(id=1, run_id=run_id, event_type="run.queued", payload={}, created_at=now)
+    ev2 = RunEvent(id=2, run_id=run_id, event_type="node.started", payload={}, created_at=now)
+    ev3 = RunEvent(id=3, run_id=run_id, event_type="run.completed", payload={}, created_at=now)
+    stored_events = [ev1]
+
+    class _FakeReader:
+        async def get_by_id(self, _rid: uuid.UUID, **_kw: Any) -> GovernanceRun:
+            return run
+
+        async def list_events_after(self, _rid: uuid.UUID, after_id: int = 0) -> list[RunEvent]:
+            return [e for e in stored_events if e.id > after_id]
+
+    class _DupSubscriber:
+        @asynccontextmanager
+        async def subscribe(self, _channel: str) -> Any:
+            async def _gen() -> Any:
+                # ev2 persisted before keepalive, then ALSO arrives late via Pub/Sub
+                stored_events.append(ev2)
+                yield ""  # keepalive emits ev2 from DB
+                yield json.dumps(serialize_run_event(ev2))  # duplicate Pub/Sub -> must skip
+                stored_events.append(ev3)
+                run.status = "completed"
+                yield json.dumps(serialize_run_event(ev3))  # terminal -> emits once & closes
+
+            yield _gen()
+
+    service = RunStreamService(
+        run_reader=_FakeReader(),  # type: ignore[arg-type]
+        subscriber=_DupSubscriber(),  # type: ignore[arg-type]
+    )
+    frames = [frame async for frame in service.stream(run_id, last_event_id=0, tenant_id="acme")]
+    event_frames = [f for f in frames if not f.startswith(": keepalive")]
+    assert len(event_frames) == 3
+    assert "id: 1\n" in event_frames[0]
+    assert "id: 2\n" in event_frames[1]
+    assert "id: 3\n" in event_frames[2]
+
+
+async def test_sse_keepalive_closes_when_run_status_becomes_terminal_without_terminal_event() -> (
+    None
+):
+    from contextlib import asynccontextmanager
+
+    from saddle.services.streaming import RunStreamService
+
+    run_id = uuid.uuid4()
+    now = datetime.now(UTC)
+    run = GovernanceRun(
+        id=run_id,
+        tenant_id="acme",
+        namespace="support",
+        input_payload={"message": "hi"},
+        status="running",
+        revision_count=0,
+        created_at=now,
+        updated_at=now,
+    )
+
+    class _FakeReader:
+        async def get_by_id(self, _rid: uuid.UUID, **_kw: Any) -> GovernanceRun:
+            return run
+
+        async def list_events_after(self, _rid: uuid.UUID, after_id: int = 0) -> list[RunEvent]:
+            return []
+
+    class _StatusOnlySubscriber:
+        @asynccontextmanager
+        async def subscribe(self, _channel: str) -> Any:
+            async def _gen() -> Any:
+                run.status = "failed"
+                yield ""  # keepalive re-checks fresh status and closes stream
+
+            yield _gen()
+
+    service = RunStreamService(
+        run_reader=_FakeReader(),  # type: ignore[arg-type]
+        subscriber=_StatusOnlySubscriber(),  # type: ignore[arg-type]
+    )
+    frames = [frame async for frame in service.stream(run_id, last_event_id=0, tenant_id="acme")]
+    assert frames == []
+
+
+# ---------------------------------------------------------------------------
+# Stale worker exception handling / lease fencing in execute() and resume()
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("mode", ["execute", "resume"])
+async def test_stale_worker_exception_does_not_release_budget_or_emit_failed(
+    mode: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime.now(UTC)
+    run = GovernanceRun(
+        id=uuid.uuid4(),
+        tenant_id="acme",
+        namespace="support",
+        input_payload={"message": "hi"},
+        status="queued",
+        revision_count=0,
+        execution_attempts=0,
+        side_effect_in_progress=False,
+        created_at=now,
+        updated_at=now,
+    )
+    dec_id = uuid.uuid4()
+    events: list[RunEvent] = []
+    published: list[tuple[str, str]] = []
+    budget_released = False
+
+    class _BudgetSpy:
+        async def renew_reservation(self, _rid: uuid.UUID, **_kw: Any) -> None:
+            return None
+
+        async def ensure_active_reservation(self, _rid: uuid.UUID, **_kw: Any) -> None:
+            return None
+
+        async def release_run(self, _rid: uuid.UUID) -> None:
+            nonlocal budget_released
+            budget_released = True
+
+    class _RecordingBus:
+        async def publish(self, channel: str, message: str) -> None:
+            published.append((channel, message))
+
+    class _LeaseLostDuringWorkStore:
+        async def get_by_id_internal(self, _rid: uuid.UUID) -> GovernanceRun:
+            return run
+
+        async def claim_for_execution(self, _rid: uuid.UUID, **_kw: Any) -> GovernanceRun:
+            run.status = "running"
+            run.lease_owner = "stale-worker"
+            run.lease_expires_at = datetime.now(UTC) + timedelta(seconds=60)
+            return run
+
+        async def claim_decision_for_resume(
+            self, _rid: uuid.UUID, _did: uuid.UUID, **_kw: Any
+        ) -> HumanDecision:
+            run.status = "running"
+            run.lease_owner = "stale-worker"
+            run.lease_expires_at = datetime.now(UTC) + timedelta(seconds=60)
+            return HumanDecision(
+                id=dec_id,
+                run_id=run.id,
+                reviewer="alice",
+                action="approve",
+                interrupt_id="int-1",
+                created_at=now,
+            )
+
+        async def renew_lease(self, _rid: uuid.UUID, **_kw: Any) -> bool:
+            return True
+
+        async def update_run(self, _rid: uuid.UUID, **kwargs: Any) -> GovernanceRun:
+            expected = kwargs.get("expected_lease_owner")
+            if expected is not None and run.lease_owner != expected:
+                raise ConflictError("Lease now owned by winning-worker")
+            return run
+
+        async def append_event(
+            self,
+            run_id: uuid.UUID,
+            *,
+            event_type: str,
+            payload: dict[str, Any],
+            node_name: str | None = None,
+        ) -> RunEvent:
+            ev = RunEvent(
+                id=len(events) + 1,
+                run_id=run_id,
+                event_type=event_type,
+                node_name=node_name,
+                payload=payload,
+                created_at=datetime.now(UTC),
+            )
+            events.append(ev)
+            return ev
+
+    class _FailingGraphAfterOwnershipLoss:
+        async def aget_state(self, _cfg: Any) -> None:
+            return None
+
+        async def ainvoke(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            # Winning worker replaces lease before stale worker hits a non-ConflictError
+            run.lease_owner = "winning-worker"
+            raise RuntimeError("transient provider 502")
+
+    monkeypatch.setattr(
+        "saddle.worker.executor.build_governance_graph",
+        lambda *_a, **_kw: _FailingGraphAfterOwnershipLoss(),
+    )
+    store = _LeaseLostDuringWorkStore()
+    executor = LangGraphRunExecutor(
+        run_store=store,  # type: ignore[arg-type]
+        provider_store=object(),  # type: ignore[arg-type]
+        publisher=RunEventPublisher(store=store, bus=_RecordingBus()),  # type: ignore[arg-type]
+        settings=_settings(worker_lease_ttl_seconds=60),
+        draft_model_override=object(),  # type: ignore[arg-type]
+        judge_model_override=object(),  # type: ignore[arg-type]
+        budget_ledger=_BudgetSpy(),  # type: ignore[arg-type]
+        worker_id="stale-worker",
+    )
+
+    with pytest.raises(ConflictError):
+        if mode == "execute":
+            await executor.execute(run.id)
+        else:
+            await executor.resume(
+                run.id,
+                action="approve",
+                reviewer="alice",
+                decision_id=dec_id,
+                expected_interrupt_id="int-1",
+            )
+
+    # Winning worker's state, lease, and budget MUST be completely untouched!
+    assert run.status == "running"
+    assert run.lease_owner == "winning-worker"
+    assert budget_released is False
+    assert not any(e.event_type == "run.failed" for e in events)
+    assert not any('"run.failed"' in msg for _, msg in published)
+
+
+async def test_active_owner_exception_still_fails_releases_budget_and_emits_failed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime.now(UTC)
+    run = GovernanceRun(
+        id=uuid.uuid4(),
+        tenant_id="acme",
+        namespace="support",
+        input_payload={"message": "hi"},
+        status="queued",
+        revision_count=0,
+        execution_attempts=0,
+        side_effect_in_progress=False,
+        created_at=now,
+        updated_at=now,
+    )
+    events: list[RunEvent] = []
+    budget_released = False
+
+    class _BudgetSpy:
+        async def renew_reservation(self, _rid: uuid.UUID, **_kw: Any) -> None:
+            return None
+
+        async def release_run(self, _rid: uuid.UUID) -> None:
+            nonlocal budget_released
+            budget_released = True
+
+    class _OwnedStore:
+        async def get_by_id_internal(self, _rid: uuid.UUID) -> GovernanceRun:
+            return run
+
+        async def claim_for_execution(self, _rid: uuid.UUID, **_kw: Any) -> GovernanceRun:
+            run.status = "running"
+            run.lease_owner = "active-worker"
+            run.lease_expires_at = datetime.now(UTC) + timedelta(seconds=60)
+            return run
+
+        async def renew_lease(self, _rid: uuid.UUID, **_kw: Any) -> bool:
+            return True
+
+        async def update_run(self, _rid: uuid.UUID, **kwargs: Any) -> GovernanceRun:
+            if kwargs.get("status") is not None:
+                run.status = kwargs["status"]
+            return run
+
+        async def append_event(
+            self,
+            run_id: uuid.UUID,
+            *,
+            event_type: str,
+            payload: dict[str, Any],
+            node_name: str | None = None,
+        ) -> RunEvent:
+            ev = RunEvent(
+                id=len(events) + 1,
+                run_id=run_id,
+                event_type=event_type,
+                node_name=node_name,
+                payload=payload,
+                created_at=datetime.now(UTC),
+            )
+            events.append(ev)
+            return ev
+
+    class _BoomGraph:
+        async def aget_state(self, _cfg: Any) -> None:
+            return None
+
+        async def ainvoke(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            raise RuntimeError("hard crash while still owner")
+
+    monkeypatch.setattr(
+        "saddle.worker.executor.build_governance_graph", lambda *_a, **_kw: _BoomGraph()
+    )
+    store = _OwnedStore()
+    executor = LangGraphRunExecutor(
+        run_store=store,  # type: ignore[arg-type]
+        provider_store=object(),  # type: ignore[arg-type]
+        publisher=RunEventPublisher(store=store),  # type: ignore[arg-type]
+        settings=_settings(worker_lease_ttl_seconds=60),
+        draft_model_override=object(),  # type: ignore[arg-type]
+        judge_model_override=object(),  # type: ignore[arg-type]
+        budget_ledger=_BudgetSpy(),  # type: ignore[arg-type]
+        worker_id="active-worker",
+    )
+
+    with pytest.raises(RuntimeError, match="hard crash while still owner"):
+        await executor.execute(run.id)
+
+    assert run.status == "failed"
+    assert budget_released is True
+    assert any(e.event_type == "run.failed" for e in events)

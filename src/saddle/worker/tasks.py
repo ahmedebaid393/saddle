@@ -238,12 +238,31 @@ async def recover_expired_leases(ctx: dict[str, Any]) -> dict[str, int]:
     """Reap expired `running` worker leases safely without duplicating side effects."""
     settings = ctx["settings"]
     session_factory = ctx["session_factory"]
+    bus = ctx.get("event_bus")
+    if bus is None:
+        redis_client: Redis | None = ctx.get("redis_pubsub")
+        if redis_client is not None:
+            bus = RedisEventBus(redis_client)
+
     async with session_factory() as session:
         repo = RunRepository(session)
         requeued, failed = await repo.reap_expired_leases(
             max_attempts=settings.worker_max_execution_attempts,
             legacy_cutoff_seconds=settings.worker_lease_ttl_seconds,
         )
+        committed_events = repo.pop_committed_events()
+        if committed_events and bus is not None:
+            publisher = RunEventPublisher(store=repo, bus=bus)
+            for ev in committed_events:
+                try:
+                    await publisher.publish_existing(ev)
+                except Exception:
+                    logger.warning(
+                        "Failed to broadcast lease reaper event id=%s for run=%s",
+                        ev.id,
+                        ev.run_id,
+                        exc_info=True,
+                    )
         if requeued or failed:
             logger.warning(
                 "Lease reaper cycle complete: requeued=%d failed=%d",

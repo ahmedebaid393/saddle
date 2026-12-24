@@ -702,12 +702,21 @@ class LangGraphRunExecutor:
                 raise
             except Exception as exc:
                 logger.exception("Governance run failed: %s", exc)
-                with contextlib.suppress(ConflictError):
+                try:
                     await self._update_run_owned(
                         run_id,
                         status="failed",
                         final_output={"error": str(exc)},
                     )
+                except ConflictError as fence_exc:
+                    logger.warning(
+                        "Worker '%s' lost lease before persisting failure for run=%s; "
+                        "skipping budget release and run.failed event: %s",
+                        self._worker_id,
+                        run_id,
+                        fence_exc,
+                    )
+                    raise
                 if self._budget_ledger is not None:
                     with contextlib.suppress(Exception):
                         await self._budget_ledger.release_run(run_id)
@@ -843,6 +852,10 @@ class LangGraphRunExecutor:
                             tenant_id=getattr(run, "tenant_id", "default"),
                         )
                     if claimed_dec is None:
+                        pop_events = getattr(self._run_store, "pop_committed_events", None)
+                        if pop_events is not None:
+                            for committed_ev in pop_events():
+                                await self._publisher.publish_existing(committed_ev)
                         logger.warning(
                             "Skipping duplicate/stale/mismatched resume decision=%s for run=%s",
                             decision_id,
@@ -969,12 +982,21 @@ class LangGraphRunExecutor:
                 raise
             except Exception as exc:
                 logger.exception("Governance run resume failed: %s", exc)
-                with contextlib.suppress(ConflictError):
+                try:
                     await self._update_run_owned(
                         run_id,
                         status="failed",
                         final_output={"error": str(exc)},
                     )
+                except ConflictError as fence_exc:
+                    logger.warning(
+                        "Worker '%s' lost lease before persisting resume failure for run=%s; "
+                        "skipping budget release and run.failed event: %s",
+                        self._worker_id,
+                        run_id,
+                        fence_exc,
+                    )
+                    raise
                 if self._budget_ledger is not None:
                     with contextlib.suppress(Exception):
                         await self._budget_ledger.release_run(run_id)

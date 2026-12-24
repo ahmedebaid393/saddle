@@ -17,6 +17,13 @@ _UNSET: Any = object()
 class RunRepository:
     def __init__(self, db: AsyncSession) -> None:
         self._db = db
+        self._committed_events: list[RunEvent] = []
+
+    def pop_committed_events(self) -> list[RunEvent]:
+        """Return and clear events committed by the most recent repository mutation."""
+        events = list(self._committed_events)
+        self._committed_events.clear()
+        return events
 
     async def get_by_id(
         self,
@@ -220,6 +227,7 @@ class RunRepository:
         )
         requeued = 0
         failed = 0
+        reaped_events: list[RunEvent] = []
         for run in rows:
             is_legacy = run.lease_expires_at is None
             if run.side_effect_in_progress:
@@ -233,18 +241,18 @@ class RunRepository:
                 run.pending_decision_id = None
                 run.final_output = {"error": reason}
                 run.updated_at = ts
-                self._db.add(
-                    RunEvent(
-                        run_id=run.id,
-                        event_type="run.failed",
-                        node_name="lease_reaper",
-                        payload={
-                            "error": reason,
-                            "attempts": run.execution_attempts,
-                            "legacy_null_lease": is_legacy,
-                        },
-                    )
+                ev = RunEvent(
+                    run_id=run.id,
+                    event_type="run.failed",
+                    node_name="lease_reaper",
+                    payload={
+                        "error": reason,
+                        "attempts": run.execution_attempts,
+                        "legacy_null_lease": is_legacy,
+                    },
                 )
+                self._db.add(ev)
+                reaped_events.append(ev)
                 failed += 1
             elif int(run.execution_attempts or 0) + 1 >= max_attempts:
                 reason = (
@@ -258,18 +266,18 @@ class RunRepository:
                 run.pending_decision_id = None
                 run.final_output = {"error": reason}
                 run.updated_at = ts
-                self._db.add(
-                    RunEvent(
-                        run_id=run.id,
-                        event_type="run.failed",
-                        node_name="lease_reaper",
-                        payload={
-                            "error": reason,
-                            "attempts": run.execution_attempts,
-                            "legacy_null_lease": is_legacy,
-                        },
-                    )
+                ev = RunEvent(
+                    run_id=run.id,
+                    event_type="run.failed",
+                    node_name="lease_reaper",
+                    payload={
+                        "error": reason,
+                        "attempts": run.execution_attempts,
+                        "legacy_null_lease": is_legacy,
+                    },
                 )
+                self._db.add(ev)
+                reaped_events.append(ev)
                 failed += 1
             else:
                 run.execution_attempts = int(run.execution_attempts or 0) + 1
@@ -287,19 +295,19 @@ class RunRepository:
                     job_type = "execute_run"
                     dedup_key = f"run:{run.id}:retry:{run.execution_attempts}"
                     decision_id = None
-                self._db.add(
-                    RunEvent(
-                        run_id=run.id,
-                        event_type="run.lease_requeued",
-                        node_name="lease_reaper",
-                        payload={
-                            "attempts": run.execution_attempts,
-                            "recovery_job_type": job_type,
-                            "pending_decision_id": str(decision_id) if decision_id else None,
-                            "legacy_null_lease": is_legacy,
-                        },
-                    )
+                ev = RunEvent(
+                    run_id=run.id,
+                    event_type="run.lease_requeued",
+                    node_name="lease_reaper",
+                    payload={
+                        "attempts": run.execution_attempts,
+                        "recovery_job_type": job_type,
+                        "pending_decision_id": str(decision_id) if decision_id else None,
+                        "legacy_null_lease": is_legacy,
+                    },
                 )
+                self._db.add(ev)
+                reaped_events.append(ev)
                 self._db.add(
                     OutboxJob(
                         job_type=job_type,
@@ -313,6 +321,9 @@ class RunRepository:
 
         if rows:
             await self._db.commit()
+            for ev in reaped_events:
+                await self._db.refresh(ev)
+            self._committed_events.extend(reaped_events)
         return requeued, failed
 
     async def claim_decision_for_resume(
@@ -418,19 +429,20 @@ class RunRepository:
             run.pending_decision_id = None
             run.final_output = {"error": reason}
             run.updated_at = now
-            self._db.add(
-                RunEvent(
-                    run_id=run.id,
-                    event_type="run.failed",
-                    node_name="hitl_gate",
-                    payload={
-                        "error": reason,
-                        "decision_id": str(decision.id),
-                        "reason_code": "legacy_decision_missing_interrupt_id",
-                    },
-                )
+            failed_event = RunEvent(
+                run_id=run.id,
+                event_type="run.failed",
+                node_name="hitl_gate",
+                payload={
+                    "error": reason,
+                    "decision_id": str(decision.id),
+                    "reason_code": "legacy_decision_missing_interrupt_id",
+                },
             )
+            self._db.add(failed_event)
             await self._db.commit()
+            await self._db.refresh(failed_event)
+            self._committed_events.append(failed_event)
             return None
 
         if expected_interrupt_id is not None:
