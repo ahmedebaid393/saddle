@@ -134,6 +134,7 @@ class RunRepository:
                 GovernanceRun.id == run_id,
                 GovernanceRun.status == "running",
                 GovernanceRun.lease_owner == worker_id,
+                GovernanceRun.lease_expires_at > now,
             )
             .values(
                 lease_expires_at=now + timedelta(seconds=lease_ttl_seconds),
@@ -158,6 +159,7 @@ class RunRepository:
                 GovernanceRun.id == run_id,
                 GovernanceRun.status == "running",
                 GovernanceRun.lease_owner == worker_id,
+                GovernanceRun.lease_expires_at > now,
             )
             .values(side_effect_in_progress=True, updated_at=now)
         )

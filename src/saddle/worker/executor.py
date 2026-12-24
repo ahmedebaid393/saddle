@@ -3,6 +3,7 @@ import contextlib
 import logging
 import os
 import socket
+import time
 import uuid
 from collections.abc import Awaitable
 from datetime import UTC, datetime
@@ -143,8 +144,10 @@ class LangGraphRunExecutor:
         self,
         run_id: uuid.UUID,
         coro: Awaitable[dict[str, Any]],
+        *,
+        lease_lost_event: asyncio.Event | None = None,
     ) -> dict[str, Any]:
-        """Periodically renew the worker lease (fencing token) and budget reservation."""
+        """Periodically renew the worker lease (fail-closed) and budget reservation."""
         renew_budget_fn = (
             getattr(self._budget_ledger, "renew_reservation", None)
             if self._budget_ledger is not None
@@ -157,10 +160,16 @@ class LangGraphRunExecutor:
         budget_ttl = max(3, int(self._settings.budget_reservation_ttl_seconds))
         lease_ttl = max(3, int(getattr(self._settings, "worker_lease_ttl_seconds", 180)))
         interval = max(1.0, min(budget_ttl, lease_ttl) / 3.0)
-        lease_lost = asyncio.Event()
+        safe_window = max(0.0, float(lease_ttl) - interval)
+        max_consecutive_failures = 2
+        last_confirmed_at = time.monotonic()
+        consecutive_failures = 0
+        lease_lost = lease_lost_event if lease_lost_event is not None else asyncio.Event()
+        lease_loss_reason = "lease was replaced by another worker"
         work_task: asyncio.Task[dict[str, Any]] = asyncio.create_task(coro)  # type: ignore[arg-type]
 
         async def _heartbeat() -> None:
+            nonlocal last_confirmed_at, consecutive_failures, lease_loss_reason
             while True:
                 await asyncio.sleep(interval)
                 if renew_lease_fn is not None:
@@ -169,9 +178,38 @@ class LangGraphRunExecutor:
                             run_id, worker_id=self._worker_id, lease_ttl_seconds=lease_ttl
                         )
                     except Exception:
-                        logger.warning("Failed to renew worker lease heartbeat", exc_info=True)
-                        still_owned = True
+                        consecutive_failures += 1
+                        elapsed = time.monotonic() - last_confirmed_at
+                        logger.warning(
+                            "Failed to renew worker lease heartbeat for run=%s "
+                            "(attempt %d/%d, elapsed=%.1fs/%.1fs)",
+                            run_id,
+                            consecutive_failures,
+                            max_consecutive_failures,
+                            elapsed,
+                            safe_window,
+                            exc_info=True,
+                        )
+                        if consecutive_failures >= max_consecutive_failures or (
+                            elapsed >= safe_window
+                        ):
+                            lease_loss_reason = (
+                                "heartbeat renewal failed closed after "
+                                f"{consecutive_failures} consecutive errors"
+                            )
+                            logger.error(
+                                "Worker '%s' aborting run=%s: %s",
+                                self._worker_id,
+                                run_id,
+                                lease_loss_reason,
+                            )
+                            lease_lost.set()
+                            work_task.cancel()
+                            return
+                        # Never treat an exception as confirmed ownership; retry within window.
+                        continue
                     if not still_owned:
+                        lease_loss_reason = "lease was replaced by another worker"
                         logger.warning(
                             "Worker '%s' lost lease for run=%s; cancelling stale execution",
                             self._worker_id,
@@ -180,6 +218,8 @@ class LangGraphRunExecutor:
                         lease_lost.set()
                         work_task.cancel()
                         return
+                    last_confirmed_at = time.monotonic()
+                    consecutive_failures = 0
                 if renew_budget_fn is not None:
                     try:
                         await renew_budget_fn(run_id, ttl_seconds=budget_ttl)
@@ -194,13 +234,17 @@ class LangGraphRunExecutor:
         except asyncio.CancelledError:
             if lease_lost.is_set():
                 raise ConflictError(
-                    f"Run {run_id} lease was replaced by another worker; aborting stale execution"
+                    f"Run {run_id} {lease_loss_reason}; aborting stale execution"
                 ) from None
             raise
         finally:
             hb_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await hb_task
+            if not work_task.done():
+                work_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await work_task
 
     async def _resolve_models(
         self, run: GovernanceRun
@@ -228,14 +272,22 @@ class LangGraphRunExecutor:
         judge_model: Model,
         provider_label: TrackedProvider,
         model_name: str,
+        lease_lost_event: asyncio.Event | None = None,
     ) -> Any:
         mark_side_effect_fn = getattr(self._run_store, "mark_side_effect_in_progress", None)
 
         async def _on_side_effect_start() -> None:
+            if lease_lost_event is not None and lease_lost_event.is_set():
+                raise ConflictError(
+                    f"Run {run_id} lease ownership lost for worker '{self._worker_id}'; "
+                    "refusing external tool execution"
+                )
             if mark_side_effect_fn is None:
                 return
             owned = await mark_side_effect_fn(run_id, worker_id=self._worker_id)
             if not owned:
+                if lease_lost_event is not None:
+                    lease_lost_event.set()
                 raise ConflictError(
                     f"Run {run_id} lease is no longer owned by worker '{self._worker_id}'; "
                     "refusing external tool execution"
@@ -483,6 +535,7 @@ class LangGraphRunExecutor:
             )
 
             try:
+                lease_lost_event = asyncio.Event()
                 draft_model, judge_model, provider_label, model_name = await self._resolve_models(
                     run
                 )
@@ -492,6 +545,7 @@ class LangGraphRunExecutor:
                     judge_model=judge_model,
                     provider_label=provider_label,
                     model_name=model_name,
+                    lease_lost_event=lease_lost_event,
                 )
 
                 config = {"configurable": {"thread_id": str(run_id)}}
@@ -512,7 +566,9 @@ class LangGraphRunExecutor:
                     )
 
                 result_state = await self._run_with_heartbeat(
-                    run_id, graph.ainvoke(graph_input, config=config)
+                    run_id,
+                    graph.ainvoke(graph_input, config=config),
+                    lease_lost_event=lease_lost_event,
                 )
                 return await self._persist_graph_outcome(run_id, run.namespace, result_state)
             except ConflictError as exc:
@@ -619,6 +675,7 @@ class LangGraphRunExecutor:
                     payload={"action": action, "reviewer": reviewer},
                 )
 
+                lease_lost_event = asyncio.Event()
                 draft_model, judge_model, provider_label, model_name = await self._resolve_models(
                     run
                 )
@@ -628,13 +685,16 @@ class LangGraphRunExecutor:
                     judge_model=judge_model,
                     provider_label=provider_label,
                     model_name=model_name,
+                    lease_lost_event=lease_lost_event,
                 )
                 config = {"configurable": {"thread_id": str(run_id)}}
                 resume_cmd = Command(
                     resume={"action": action, "reviewer": reviewer, "feedback": feedback}
                 )
                 result_state = await self._run_with_heartbeat(
-                    run_id, graph.ainvoke(resume_cmd, config=config)
+                    run_id,
+                    graph.ainvoke(resume_cmd, config=config),
+                    lease_lost_event=lease_lost_event,
                 )
                 return await self._persist_graph_outcome(run_id, run.namespace, result_state)
             except ConflictError as exc:

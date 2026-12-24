@@ -1,3 +1,4 @@
+import asyncio
 import uuid
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -9,6 +10,7 @@ from pydantic import SecretStr
 
 from saddle.config import Settings
 from saddle.db.models import GovernanceRun, RunEvent
+from saddle.exceptions import ConflictError
 from saddle.llm.metrics import (
     CONSERVATIVE_UNKNOWN_CLOUD_PRICING,
     UNKNOWN_MODEL_PRICING_FALLBACKS_TOTAL,
@@ -172,3 +174,188 @@ async def test_run_agent_tracked_uses_provider_cost_when_reported_else_fallback(
         model_name="gemini-unknown-x",
     )
     assert r_fallback.metrics.estimated_cost_usd > 0.0
+
+
+# ---------------------------------------------------------------------------
+# Issue 5: Heartbeat renewal must fail closed & clean up tasks
+# ---------------------------------------------------------------------------
+def _make_heartbeat_executor(renew_lease_fn: Any, *, lease_ttl: int = 3) -> LangGraphRunExecutor:
+    class _Store:
+        async def get_by_id(self, _rid: uuid.UUID) -> None:
+            return None
+
+        async def update_run(self, _rid: uuid.UUID, **_kw: Any) -> None:
+            return None
+
+        async def renew_lease(self, run_id: uuid.UUID, **kw: Any) -> bool:
+            return await renew_lease_fn(run_id, **kw)
+
+        async def mark_side_effect_in_progress(self, _rid: uuid.UUID, **_kw: Any) -> bool:
+            return True
+
+    return LangGraphRunExecutor(
+        run_store=_Store(),  # type: ignore[arg-type]
+        provider_store=object(),  # type: ignore[arg-type]
+        publisher=RunEventPublisher(store=_Store()),  # type: ignore[arg-type]
+        settings=_settings(worker_lease_ttl_seconds=lease_ttl, budget_reservation_ttl_seconds=3),
+        worker_id="worker-a",
+    )
+
+
+async def test_heartbeat_fails_closed_on_repeated_db_exceptions() -> None:
+    calls = 0
+    work_cancelled = False
+
+    async def _always_fail(_rid: uuid.UUID, **_kw: Any) -> bool:
+        nonlocal calls
+        calls += 1
+        raise RuntimeError("db connection lost")
+
+    async def _slow_work() -> dict[str, Any]:
+        nonlocal work_cancelled
+        try:
+            await asyncio.sleep(10.0)
+            return {"final_status": "completed"}
+        except asyncio.CancelledError:
+            work_cancelled = True
+            raise
+
+    executor = _make_heartbeat_executor(_always_fail, lease_ttl=3)
+    with pytest.raises(ConflictError, match="failed closed"):
+        await executor._run_with_heartbeat(uuid.uuid4(), _slow_work())
+
+    assert calls == 2
+    assert work_cancelled is True
+
+
+async def test_heartbeat_recovers_after_single_transient_error_within_safe_window() -> None:
+    calls = 0
+
+    async def _flaky_once(_rid: uuid.UUID, **_kw: Any) -> bool:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("transient blip")
+        return True
+
+    async def _work() -> dict[str, Any]:
+        await asyncio.sleep(2.3)
+        return {"final_status": "completed"}
+
+    executor = _make_heartbeat_executor(_flaky_once, lease_ttl=3)
+    result = await executor._run_with_heartbeat(uuid.uuid4(), _work())
+    assert result == {"final_status": "completed"}
+    assert calls >= 2
+
+
+async def test_heartbeat_cancels_when_competing_worker_replaces_lease() -> None:
+    work_cancelled = False
+
+    async def _replaced(_rid: uuid.UUID, **_kw: Any) -> bool:
+        return False
+
+    async def _slow_work() -> dict[str, Any]:
+        nonlocal work_cancelled
+        try:
+            await asyncio.sleep(10.0)
+            return {"final_status": "completed"}
+        except asyncio.CancelledError:
+            work_cancelled = True
+            raise
+
+    executor = _make_heartbeat_executor(_replaced, lease_ttl=3)
+    with pytest.raises(ConflictError, match="replaced by another worker"):
+        await executor._run_with_heartbeat(uuid.uuid4(), _slow_work())
+
+    assert work_cancelled is True
+
+
+async def test_heartbeat_cleans_up_tasks_on_external_cancellation() -> None:
+    work_cancelled = False
+
+    async def _healthy(_rid: uuid.UUID, **_kw: Any) -> bool:
+        return True
+
+    async def _slow_work() -> dict[str, Any]:
+        nonlocal work_cancelled
+        try:
+            await asyncio.sleep(10.0)
+            return {"final_status": "completed"}
+        except asyncio.CancelledError:
+            work_cancelled = True
+            raise
+
+    executor = _make_heartbeat_executor(_healthy, lease_ttl=3)
+    task = asyncio.create_task(executor._run_with_heartbeat(uuid.uuid4(), _slow_work()))
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert work_cancelled is True
+
+
+async def test_heartbeat_normal_renewal_succeeds() -> None:
+    renewals = 0
+
+    async def _healthy(_rid: uuid.UUID, **_kw: Any) -> bool:
+        nonlocal renewals
+        renewals += 1
+        return True
+
+    async def _work() -> dict[str, Any]:
+        await asyncio.sleep(1.3)
+        return {"final_status": "completed"}
+
+    executor = _make_heartbeat_executor(_healthy, lease_ttl=3)
+    result = await executor._run_with_heartbeat(uuid.uuid4(), _work())
+    assert result == {"final_status": "completed"}
+    assert renewals >= 1
+
+
+async def test_side_effect_blocked_when_lease_lost_event_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    side_effect_db_called = False
+    captured_hook: Any = None
+
+    class _TrackingStore:
+        async def get_by_id(self, _rid: uuid.UUID) -> None:
+            return None
+
+        async def update_run(self, _rid: uuid.UUID, **_kw: Any) -> None:
+            return None
+
+        async def mark_side_effect_in_progress(self, _rid: uuid.UUID, **_kw: Any) -> bool:
+            nonlocal side_effect_db_called
+            side_effect_db_called = True
+            return True
+
+    def _capture_graph(deps: Any, **_kw: Any) -> object:
+        nonlocal captured_hook
+        captured_hook = deps.on_side_effect_start
+        return object()
+
+    monkeypatch.setattr("saddle.worker.executor.build_governance_graph", _capture_graph)
+    store = _TrackingStore()
+    executor = LangGraphRunExecutor(
+        run_store=store,  # type: ignore[arg-type]
+        provider_store=object(),  # type: ignore[arg-type]
+        publisher=RunEventPublisher(store=store),  # type: ignore[arg-type]
+        settings=_settings(),
+        worker_id="worker-a",
+    )
+    lost_event = asyncio.Event()
+    lost_event.set()
+    executor._build_graph(
+        run_id=uuid.uuid4(),
+        draft_model=object(),  # type: ignore[arg-type]
+        judge_model=object(),  # type: ignore[arg-type]
+        provider_label="test",
+        model_name="test",
+        lease_lost_event=lost_event,
+    )
+    assert captured_hook is not None
+    with pytest.raises(ConflictError, match="lease ownership lost"):
+        await captured_hook()
+    assert side_effect_db_called is False
