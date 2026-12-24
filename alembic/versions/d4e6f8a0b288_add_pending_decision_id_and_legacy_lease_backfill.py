@@ -37,15 +37,9 @@ def upgrade() -> None:
         ["id"],
         ondelete="SET NULL",
     )
-    # Backfill legacy running rows with NULL lease_expires_at using updated_at + 180s
-    # so live recent workers are not reclaimed prematurely while stale rows become recoverable.
-    op.execute(
-        """
-        UPDATE governance_runs
-        SET lease_expires_at = updated_at + INTERVAL '180 seconds'
-        WHERE status = 'running' AND lease_expires_at IS NULL
-        """
-    )
+    # Legacy `running` rows with `lease_expires_at IS NULL` are intentionally left NULL
+    # so the runtime lease reaper and claim logic apply the operator-configured
+    # `worker_lease_ttl_seconds` cutoff instead of a hard-coded migration interval.
 
 
 def downgrade() -> None:

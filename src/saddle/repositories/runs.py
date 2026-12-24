@@ -11,6 +11,7 @@ from saddle.exceptions import ConflictError, NotFoundError
 
 DEFAULT_LEASE_TTL_SECONDS = 180
 DEFAULT_MAX_EXECUTION_ATTEMPTS = 3
+_UNSET: Any = object()
 
 
 class RunRepository:
@@ -81,11 +82,18 @@ class RunRepository:
         """
         now = datetime.now(UTC)
         lease_expiry = now + timedelta(seconds=lease_ttl_seconds)
+        legacy_cutoff = now - timedelta(seconds=lease_ttl_seconds)
         is_reclaim = and_(
             GovernanceRun.status == "running",
             or_(
-                GovernanceRun.lease_expires_at.is_(None),
-                GovernanceRun.lease_expires_at <= now,
+                and_(
+                    GovernanceRun.lease_expires_at.is_not(None),
+                    GovernanceRun.lease_expires_at <= now,
+                ),
+                and_(
+                    GovernanceRun.lease_expires_at.is_(None),
+                    GovernanceRun.updated_at <= legacy_cutoff,
+                ),
             ),
         )
         claimable = or_(GovernanceRun.status == "queued", is_reclaim)
@@ -332,10 +340,14 @@ class RunRepository:
             await self._db.rollback()
             return None
 
+        legacy_cutoff = now - timedelta(seconds=lease_ttl_seconds)
         is_reclaim_same_decision = (
             run.status == "running"
             and run.pending_decision_id == decision_id
-            and (run.lease_expires_at is None or run.lease_expires_at <= now)
+            and (
+                (run.lease_expires_at is not None and run.lease_expires_at <= now)
+                or (run.lease_expires_at is None and run.updated_at <= legacy_cutoff)
+            )
         )
         is_requeued_same_decision = (
             run.status == "queued" and run.pending_decision_id == decision_id
@@ -375,6 +387,14 @@ class RunRepository:
             .limit(1)
         )
         if latest_decision_id != decision_id:
+            await self._db.rollback()
+            return None
+
+        if (
+            decision.interrupt_id is not None
+            and run.current_interrupt_id is not None
+            and decision.interrupt_id != run.current_interrupt_id
+        ):
             await self._db.rollback()
             return None
 
@@ -491,21 +511,28 @@ class RunRepository:
         token_usage: dict[str, Any] | None = None,
         estimated_cost_usd: float | None = None,
         latency_ms: int | None = None,
+        current_interrupt_id: Any = _UNSET,
         clear_lease: bool = False,
         expected_lease_owner: str | None = None,
     ) -> GovernanceRun:
+        now = datetime.now(UTC)
         if expected_lease_owner is not None:
             run = await self._db.scalar(
                 select(GovernanceRun)
                 .where(
                     GovernanceRun.id == run_id,
+                    GovernanceRun.status == "running",
                     GovernanceRun.lease_owner == expected_lease_owner,
+                    GovernanceRun.lease_expires_at.is_not(None),
+                    GovernanceRun.lease_expires_at > now,
                 )
                 .with_for_update()
             )
             if run is None:
+                await self._db.rollback()
                 raise ConflictError(
-                    f"Run {run_id} lease is no longer owned by worker '{expected_lease_owner}'"
+                    f"Run {run_id} lease is no longer active or owned by worker "
+                    f"'{expected_lease_owner}'"
                 )
         else:
             run = await self.get_by_id_internal(run_id)
@@ -528,11 +555,16 @@ class RunRepository:
             run.estimated_cost_usd = estimated_cost_usd
         if latency_ms is not None:
             run.latency_ms = latency_ms
+        if current_interrupt_id is not _UNSET:
+            run.current_interrupt_id = current_interrupt_id
         if clear_lease:
             run.lease_owner = None
             run.lease_expires_at = None
             run.side_effect_in_progress = False
             run.pending_decision_id = None
+            if current_interrupt_id is _UNSET and status != "waiting_approval":
+                run.current_interrupt_id = None
+        run.updated_at = now
 
         await self._db.commit()
         await self._db.refresh(run)

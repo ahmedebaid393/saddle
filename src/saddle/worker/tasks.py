@@ -204,6 +204,7 @@ async def resume_governance_run(
             reviewer=decision.reviewer,
             feedback=decision.feedback,
             decision_id=parsed_decision_id,
+            expected_interrupt_id=decision.interrupt_id,
         )
         return {"run_id": str(updated.id), "status": updated.status, "verdict": updated.verdict}
 

@@ -526,3 +526,265 @@ async def test_live_postgres_worker_lease_recovery_and_outbox_skip_locked() -> N
             await s.execute(delete(GovernanceRun).where(GovernanceRun.tenant_id == tenant_id))
             await s.commit()
         await local_engine.dispose()
+
+
+@pytest.mark.integration
+async def test_live_postgres_update_run_enforces_lease_expiry_and_interrupt_binding() -> None:
+    """Real Postgres tests for update_run lease-expiry fencing and HITL interrupt_id binding."""
+    settings = get_settings()
+    tenant_id = f"it-fencing-{uuid.uuid4().hex[:8]}"
+    local_engine = create_async_engine(settings.database_url, pool_size=6, max_overflow=2)
+    local_session_factory = async_sessionmaker(
+        local_engine, class_=AsyncSession, expire_on_commit=False
+    )
+
+    from saddle.db.models import HumanDecision
+    from saddle.exceptions import ConflictError
+
+    valid_run_id = uuid.uuid4()
+    expired_run_id = uuid.uuid4()
+    race_run_id = uuid.uuid4()
+    interrupt_run_id = uuid.uuid4()
+
+    try:
+        async with local_session_factory() as s:
+            repo = RunRepository(s)
+            for rid in (valid_run_id, expired_run_id, race_run_id, interrupt_run_id):
+                await repo.create_with_event(
+                    GovernanceRun(
+                        id=rid,
+                        tenant_id=tenant_id,
+                        namespace="support",
+                        input_payload={"message": "fencing test"},
+                        status="queued",
+                    ),
+                    event_type="run.queued",
+                    event_payload={},
+                    enqueue_outbox=False,
+                )
+
+        # 1. Valid active worker CAN persist while lease is unexpired
+        async with local_session_factory() as s:
+            repo = RunRepository(s)
+            claimed = await repo.claim_for_execution(
+                valid_run_id, tenant_id=tenant_id, worker_id="worker-valid", lease_ttl_seconds=60
+            )
+            assert claimed is not None
+            updated = await repo.update_run(
+                valid_run_id,
+                status="completed",
+                verdict="allow",
+                clear_lease=True,
+                expected_lease_owner="worker-valid",
+            )
+            assert updated.status == "completed"
+            assert updated.lease_owner is None
+
+            # Cannot persist again once status != running (even with same owner string)
+            with pytest.raises(ConflictError):
+                await repo.update_run(
+                    valid_run_id,
+                    status="failed",
+                    expected_lease_owner="worker-valid",
+                )
+
+        # 2. Same worker CANNOT persist after lease expiration even if lease_owner is unchanged
+        async with local_session_factory() as s:
+            repo = RunRepository(s)
+            claimed = await repo.claim_for_execution(
+                expired_run_id,
+                tenant_id=tenant_id,
+                worker_id="worker-expired",
+                lease_ttl_seconds=60,
+            )
+            assert claimed is not None
+            await s.execute(
+                update(GovernanceRun)
+                .where(GovernanceRun.id == expired_run_id)
+                .values(lease_expires_at=datetime.now(UTC) - timedelta(seconds=5))
+            )
+            await s.commit()
+
+            with pytest.raises(ConflictError):
+                await repo.update_run(
+                    expired_run_id,
+                    status="completed",
+                    verdict="allow",
+                    clear_lease=True,
+                    expected_lease_owner="worker-expired",
+                )
+
+            # Different worker claiming after expiry prevents old owner from persisting
+            reclaimed = await repo.claim_for_execution(
+                expired_run_id,
+                tenant_id=tenant_id,
+                worker_id="worker-new",
+                lease_ttl_seconds=60,
+            )
+            assert reclaimed is not None and reclaimed.lease_owner == "worker-new"
+            with pytest.raises(ConflictError):
+                await repo.update_run(
+                    expired_run_id,
+                    status="completed",
+                    clear_lease=True,
+                    expected_lease_owner="worker-expired",
+                )
+
+        # 3. Concurrent expiry (reaper) + finalization race cannot let expired worker win
+        async with local_session_factory() as s:
+            repo = RunRepository(s)
+            await repo.claim_for_execution(
+                race_run_id, tenant_id=tenant_id, worker_id="worker-race", lease_ttl_seconds=60
+            )
+            await s.execute(
+                update(GovernanceRun)
+                .where(GovernanceRun.id == race_run_id)
+                .values(lease_expires_at=datetime.now(UTC) - timedelta(seconds=1))
+            )
+            await s.commit()
+
+        async def _reap_task() -> tuple[int, int]:
+            async with local_session_factory() as s:
+                return await RunRepository(s).reap_expired_leases(max_attempts=3)
+
+        async def _stale_finalize_task() -> str:
+            async with local_session_factory() as s:
+                try:
+                    await RunRepository(s).update_run(
+                        race_run_id,
+                        status="completed",
+                        verdict="allow",
+                        clear_lease=True,
+                        expected_lease_owner="worker-race",
+                    )
+                    return "succeeded"
+                except ConflictError:
+                    return "rejected"
+
+        reap_res, finalize_res = await asyncio.gather(_reap_task(), _stale_finalize_task())
+        assert finalize_res == "rejected"
+        assert reap_res[0] >= 1
+
+        # 4. Postgres HITL interrupt_id binding rejects mismatched decisions
+        async with local_session_factory() as s:
+            repo = RunRepository(s)
+            await repo.claim_for_execution(
+                interrupt_run_id, tenant_id=tenant_id, worker_id="w-int", lease_ttl_seconds=60
+            )
+            await repo.update_run(
+                interrupt_run_id,
+                status="waiting_approval",
+                verdict="needs_review",
+                current_interrupt_id="interrupt-v2",
+                clear_lease=True,
+                expected_lease_owner="w-int",
+            )
+            stale_dec_id = uuid.uuid4()
+            await repo.create_decision_with_event(
+                HumanDecision(
+                    id=stale_dec_id,
+                    run_id=interrupt_run_id,
+                    reviewer="alice",
+                    action="approve",
+                    feedback="for older interrupt",
+                    interrupt_id="interrupt-v1",
+                ),
+                event_payload={"action": "approve"},
+                enqueue_outbox=False,
+            )
+            rejected = await repo.claim_decision_for_resume(
+                interrupt_run_id,
+                stale_dec_id,
+                tenant_id=tenant_id,
+                worker_id="w-int-2",
+            )
+            assert rejected is None
+    finally:
+        async with local_session_factory() as s:
+            await s.execute(delete(GovernanceRun).where(GovernanceRun.tenant_id == tenant_id))
+            await s.commit()
+        await local_engine.dispose()
+
+
+@pytest.mark.integration
+async def test_live_postgres_legacy_migration_and_configurable_ttl_recovery() -> None:
+    """Real Alembic migration test: legacy NULL-lease running rows respect runtime TTL."""
+    settings = get_settings()
+    tenant_id = f"it-mig-{uuid.uuid4().hex[:8]}"
+    legacy_run_id = uuid.uuid4()
+    local_engine = create_async_engine(settings.database_url, pool_size=4, max_overflow=2)
+    local_session_factory = async_sessionmaker(
+        local_engine, class_=AsyncSession, expire_on_commit=False
+    )
+
+    async def _run_alembic(*args: str) -> None:
+        proc = await asyncio.create_subprocess_exec(
+            "uv",
+            "run",
+            "--no-sync",
+            "alembic",
+            *args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await proc.communicate()
+        assert proc.returncode == 0, (
+            f"alembic {' '.join(args)} failed ({proc.returncode}): "
+            f"{stdout.decode()} {stderr.decode()}"
+        )
+
+    try:
+        # 1. Downgrade to c3d5e7f9a177 (pre-d4e6f8a0b288)
+        await _run_alembic("downgrade", "c3d5e7f9a177")
+
+        # 2. Insert a legacy `running` row with NULL lease_expires_at updated 240s ago
+        from sqlalchemy import text
+
+        async with local_session_factory() as s:
+            await s.execute(
+                text(
+                    """
+                    INSERT INTO governance_runs (
+                        id, tenant_id, namespace, input_payload, status,
+                        revision_count, execution_attempts, side_effect_in_progress,
+                        lease_owner, lease_expires_at, created_at, updated_at
+                    ) VALUES (
+                        :id, :tenant_id, 'support', '{"message":"legacy"}'::jsonb, 'running',
+                        0, 0, false,
+                        NULL, NULL, NOW() - INTERVAL '240 seconds', NOW() - INTERVAL '240 seconds'
+                    )
+                    """
+                ),
+                {"id": str(legacy_run_id), "tenant_id": tenant_id},
+            )
+            await s.commit()
+
+        # 3. Upgrade to head (applies d4e6f8a0b288 + e5f7a9b1c399)
+        await _run_alembic("upgrade", "head")
+
+        # 4. Verify lease_expires_at remained NULL (not stamped with a fixed 180s backfill)
+        async with local_session_factory() as s:
+            repo = RunRepository(s)
+            migrated = await repo.get_by_id(legacy_run_id, tenant_id=tenant_id, fresh=True)
+            assert migrated is not None
+            assert migrated.status == "running"
+            assert migrated.lease_expires_at is None
+
+            # With configured 600s TTL, a 240s-old active legacy worker MUST NOT be reclaimed
+            await repo.reap_expired_leases(max_attempts=3, legacy_cutoff_seconds=600)
+            still_running = await repo.get_by_id(legacy_run_id, tenant_id=tenant_id, fresh=True)
+            assert still_running is not None
+            assert still_running.status == "running"
+
+            # With configured 180s TTL, the 240s-old legacy worker IS safely recovered
+            requeued, _ = await repo.reap_expired_leases(max_attempts=3, legacy_cutoff_seconds=180)
+            assert requeued >= 1
+            recovered = await repo.get_by_id(legacy_run_id, tenant_id=tenant_id, fresh=True)
+            assert recovered is not None
+            assert recovered.status == "queued"
+    finally:
+        await _run_alembic("upgrade", "head")
+        async with local_session_factory() as s:
+            await s.execute(delete(GovernanceRun).where(GovernanceRun.tenant_id == tenant_id))
+            await s.commit()
+        await local_engine.dispose()

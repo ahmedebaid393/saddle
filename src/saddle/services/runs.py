@@ -287,6 +287,7 @@ class RunService:
             reviewer=reviewer_name,
             action=payload.action,
             feedback=payload.feedback,
+            interrupt_id=getattr(run, "current_interrupt_id", None),
         )
         created = await self._run_repo.create_decision_with_event(
             decision,

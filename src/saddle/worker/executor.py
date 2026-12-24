@@ -83,6 +83,18 @@ def _aggregate_metrics(raw_metrics: list[dict[str, Any]]) -> RunMetricsAccumulat
     return accumulator
 
 
+def _extract_interrupt_id(interrupts: Any) -> str | None:
+    if not interrupts:
+        return None
+    first = interrupts[0]
+    raw_id = getattr(first, "id", None) or getattr(first, "interrupt_id", None)
+    if raw_id is not None:
+        return str(raw_id)
+    if isinstance(first, dict) and first.get("interrupt_id") is not None:
+        return str(first["interrupt_id"])
+    return None
+
+
 class LangGraphRunExecutor:
     """Executes governance runs through the checkpointed LangGraph state machine."""
 
@@ -140,6 +152,40 @@ class LangGraphRunExecutor:
         )
         self._alert_notifier = alert_notifier or AWSClientAdapter(settings)
 
+    async def _verify_lease_before_graph(
+        self,
+        run_id: uuid.UUID,
+        *,
+        lease_lost_event: asyncio.Event,
+    ) -> None:
+        """Confirm lease ownership with a bounded timeout before starting graph execution."""
+        renew_lease_fn = getattr(self._run_store, "renew_lease", None)
+        if renew_lease_fn is None:
+            return
+        lease_ttl = max(0.2, float(getattr(self._settings, "worker_lease_ttl_seconds", 180)))
+        verify_timeout = min(5.0, max(0.05, lease_ttl / 2.0))
+        try:
+            still_owned = await asyncio.wait_for(
+                renew_lease_fn(run_id, worker_id=self._worker_id, lease_ttl_seconds=lease_ttl),
+                timeout=verify_timeout,
+            )
+        except TimeoutError as exc:
+            lease_lost_event.set()
+            raise ConflictError(
+                f"Run {run_id} pre-execution lease verification timed out after "
+                f"{verify_timeout:.2f}s; aborting before graph start"
+            ) from exc
+        except Exception as exc:
+            lease_lost_event.set()
+            raise ConflictError(
+                f"Run {run_id} pre-execution lease verification failed; aborting before graph start"
+            ) from exc
+        if not still_owned:
+            lease_lost_event.set()
+            raise ConflictError(
+                f"Run {run_id} lease expired or was replaced before graph start; aborting"
+            )
+
     async def _run_with_heartbeat(
         self,
         run_id: uuid.UUID,
@@ -147,7 +193,7 @@ class LangGraphRunExecutor:
         *,
         lease_lost_event: asyncio.Event | None = None,
     ) -> dict[str, Any]:
-        """Periodically renew the worker lease (fail-closed) and budget reservation."""
+        """Periodically renew the worker lease (fail-closed, timeout-bounded) and budget."""
         renew_budget_fn = (
             getattr(self._budget_ledger, "renew_reservation", None)
             if self._budget_ledger is not None
@@ -157,10 +203,10 @@ class LangGraphRunExecutor:
         if renew_budget_fn is None and renew_lease_fn is None:
             return await coro
 
-        budget_ttl = max(3, int(self._settings.budget_reservation_ttl_seconds))
-        lease_ttl = max(3, int(getattr(self._settings, "worker_lease_ttl_seconds", 180)))
-        interval = max(1.0, min(budget_ttl, lease_ttl) / 3.0)
-        safe_window = max(0.0, float(lease_ttl) - interval)
+        budget_ttl = max(0.2, float(self._settings.budget_reservation_ttl_seconds))
+        lease_ttl = max(0.2, float(getattr(self._settings, "worker_lease_ttl_seconds", 180)))
+        interval = max(0.05, min(budget_ttl, lease_ttl) / 3.0)
+        safe_window = max(interval, lease_ttl - interval)
         max_consecutive_failures = 2
         last_confirmed_at = time.monotonic()
         consecutive_failures = 0
@@ -171,18 +217,85 @@ class LangGraphRunExecutor:
         async def _heartbeat() -> None:
             nonlocal last_confirmed_at, consecutive_failures, lease_loss_reason
             while True:
-                await asyncio.sleep(interval)
+                remaining_safe = (last_confirmed_at + safe_window) - time.monotonic()
+                if remaining_safe <= 0.0:
+                    lease_loss_reason = "heartbeat renewal exceeded safe lease window"
+                    logger.error(
+                        "Worker '%s' aborting run=%s: %s",
+                        self._worker_id,
+                        run_id,
+                        lease_loss_reason,
+                    )
+                    lease_lost.set()
+                    work_task.cancel()
+                    return
+
+                if consecutive_failures > 0:
+                    sleep_for = min(interval / 2.0, max(0.05, remaining_safe / 2.0))
+                else:
+                    sleep_for = min(interval, remaining_safe)
+                await asyncio.sleep(sleep_for)
+
                 if renew_lease_fn is not None:
-                    try:
-                        still_owned = await renew_lease_fn(
-                            run_id, worker_id=self._worker_id, lease_ttl_seconds=lease_ttl
+                    remaining_for_call = (last_confirmed_at + safe_window) - time.monotonic()
+                    if remaining_for_call <= 0.0:
+                        lease_loss_reason = "heartbeat renewal exceeded safe lease window"
+                        logger.error(
+                            "Worker '%s' aborting run=%s: %s",
+                            self._worker_id,
+                            run_id,
+                            lease_loss_reason,
                         )
+                        lease_lost.set()
+                        work_task.cancel()
+                        return
+
+                    call_timeout = min(interval, remaining_for_call)
+                    try:
+                        still_owned = await asyncio.wait_for(
+                            renew_lease_fn(
+                                run_id,
+                                worker_id=self._worker_id,
+                                lease_ttl_seconds=lease_ttl,
+                            ),
+                            timeout=call_timeout,
+                        )
+                    except TimeoutError:
+                        consecutive_failures += 1
+                        elapsed = time.monotonic() - last_confirmed_at
+                        logger.warning(
+                            "Worker lease heartbeat timed out for run=%s "
+                            "(attempt %d/%d, timeout=%.2fs, elapsed=%.2fs/%.2fs)",
+                            run_id,
+                            consecutive_failures,
+                            max_consecutive_failures,
+                            call_timeout,
+                            elapsed,
+                            safe_window,
+                        )
+                        if consecutive_failures >= max_consecutive_failures or (
+                            elapsed >= safe_window - 0.01
+                        ):
+                            lease_loss_reason = (
+                                "heartbeat renewal timed out within safe lease window "
+                                f"after {consecutive_failures} attempt(s)"
+                            )
+                            logger.error(
+                                "Worker '%s' aborting run=%s: %s",
+                                self._worker_id,
+                                run_id,
+                                lease_loss_reason,
+                            )
+                            lease_lost.set()
+                            work_task.cancel()
+                            return
+                        continue
                     except Exception:
                         consecutive_failures += 1
                         elapsed = time.monotonic() - last_confirmed_at
                         logger.warning(
                             "Failed to renew worker lease heartbeat for run=%s "
-                            "(attempt %d/%d, elapsed=%.1fs/%.1fs)",
+                            "(attempt %d/%d, elapsed=%.2fs/%.2fs)",
                             run_id,
                             consecutive_failures,
                             max_consecutive_failures,
@@ -191,7 +304,7 @@ class LangGraphRunExecutor:
                             exc_info=True,
                         )
                         if consecutive_failures >= max_consecutive_failures or (
-                            elapsed >= safe_window
+                            elapsed >= safe_window - 0.01
                         ):
                             lease_loss_reason = (
                                 "heartbeat renewal failed closed after "
@@ -222,7 +335,10 @@ class LangGraphRunExecutor:
                     consecutive_failures = 0
                 if renew_budget_fn is not None:
                     try:
-                        await renew_budget_fn(run_id, ttl_seconds=budget_ttl)
+                        await asyncio.wait_for(
+                            renew_budget_fn(run_id, ttl_seconds=int(budget_ttl)),
+                            timeout=min(5.0, interval),
+                        )
                     except Exception:
                         logger.warning(
                             "Failed to renew budget reservation heartbeat", exc_info=True
@@ -319,6 +435,7 @@ class LangGraphRunExecutor:
                 expected_lease_owner=self._worker_id,
                 **kwargs,
             )
+        kwargs.pop("current_interrupt_id", None)
         return await self._run_store.update_run(run_id, **kwargs)
 
     async def _persist_graph_outcome(
@@ -332,9 +449,14 @@ class LangGraphRunExecutor:
 
         if interrupts:
             first_interrupt = interrupts[0]
+            interrupt_id = _extract_interrupt_id(interrupts)
             interrupt_data = getattr(first_interrupt, "value", first_interrupt)
             if not isinstance(interrupt_data, dict):
                 interrupt_data = {"details": interrupt_data}
+            else:
+                interrupt_data = dict(interrupt_data)
+            if interrupt_id is not None:
+                interrupt_data["interrupt_id"] = interrupt_id
 
             risk_score = interrupt_data.get("risk_score", result_state.get("risk_score"))
             revision_count = int(
@@ -350,6 +472,7 @@ class LangGraphRunExecutor:
                 token_usage=accumulator.to_token_usage_dict(),
                 estimated_cost_usd=accumulator.estimated_cost_usd,
                 latency_ms=accumulator.latency_ms,
+                current_interrupt_id=interrupt_id,
             )
             record_run_metrics(
                 namespace=namespace,
@@ -403,6 +526,7 @@ class LangGraphRunExecutor:
             token_usage=accumulator.to_token_usage_dict(),
             estimated_cost_usd=accumulator.estimated_cost_usd,
             latency_ms=accumulator.latency_ms,
+            current_interrupt_id=None,
         )
         record_run_metrics(
             namespace=namespace,
@@ -565,6 +689,8 @@ class LangGraphRunExecutor:
                         revision_count=run.revision_count,
                     )
 
+                await self._verify_lease_before_graph(run_id, lease_lost_event=lease_lost_event)
+
                 result_state = await self._run_with_heartbeat(
                     run_id,
                     graph.ainvoke(graph_input, config=config),
@@ -601,6 +727,7 @@ class LangGraphRunExecutor:
         reviewer: str,
         feedback: str | None = None,
         decision_id: uuid.UUID | None = None,
+        expected_interrupt_id: str | None = None,
     ) -> GovernanceRun:
         with bind_run_id(str(run_id)):
             run = await self._load_run_internal(run_id)
@@ -609,11 +736,19 @@ class LangGraphRunExecutor:
 
             # Resume requires `queued` state OR an expired `running` lease holding the exact
             # same `pending_decision_id` after a worker crash before persistence.
+            lease_ttl = int(getattr(self._settings, "worker_lease_ttl_seconds", 180))
+            now = datetime.now(UTC)
             is_expired_same_decision = (
                 run.status == "running"
                 and decision_id is not None
                 and run.pending_decision_id == decision_id
-                and (run.lease_expires_at is None or run.lease_expires_at <= datetime.now(UTC))
+                and (
+                    (run.lease_expires_at is not None and run.lease_expires_at <= now)
+                    or (
+                        run.lease_expires_at is None
+                        and (now - run.updated_at).total_seconds() >= lease_ttl
+                    )
+                )
             )
             if run.status != "queued" and not is_expired_same_decision:
                 logger.info(
@@ -623,6 +758,7 @@ class LangGraphRunExecutor:
                 )
                 return run
 
+            bound_interrupt_id = expected_interrupt_id
             if decision_id is not None:
                 claim_dec = getattr(self._run_store, "claim_decision_for_resume", None)
                 if claim_dec is not None:
@@ -632,9 +768,7 @@ class LangGraphRunExecutor:
                             decision_id,
                             tenant_id=getattr(run, "tenant_id", "default"),
                             worker_id=self._worker_id,
-                            lease_ttl_seconds=getattr(
-                                self._settings, "worker_lease_ttl_seconds", 180
-                            ),
+                            lease_ttl_seconds=lease_ttl,
                             max_attempts=getattr(
                                 self._settings, "worker_max_execution_attempts", 3
                             ),
@@ -652,6 +786,10 @@ class LangGraphRunExecutor:
                             run_id,
                         )
                         return run
+                    if bound_interrupt_id is None:
+                        bound_interrupt_id = getattr(claimed_dec, "interrupt_id", None)
+            if bound_interrupt_id is None:
+                bound_interrupt_id = getattr(run, "current_interrupt_id", None)
 
             logger.info("Resuming governance run with action=%s reviewer=%s", action, reviewer)
             try:
@@ -688,6 +826,45 @@ class LangGraphRunExecutor:
                     lease_lost_event=lease_lost_event,
                 )
                 config = {"configurable": {"thread_id": str(run_id)}}
+                if self._checkpointer is not None:
+                    snapshot = await graph.aget_state(config)
+                    active_interrupts = getattr(snapshot, "interrupts", None) or ()
+                    if active_interrupts:
+                        active_interrupt_id = _extract_interrupt_id(active_interrupts)
+                        if (
+                            bound_interrupt_id is not None
+                            and active_interrupt_id is not None
+                            and active_interrupt_id != bound_interrupt_id
+                        ):
+                            logger.warning(
+                                "Checkpoint for run=%s already advanced past interrupt=%s to "
+                                "interrupt=%s; reconciling waiting_approval without re-applying "
+                                "decision=%s",
+                                run_id,
+                                bound_interrupt_id,
+                                active_interrupt_id,
+                                decision_id,
+                            )
+                            reconciled_state = {
+                                **dict(snapshot.values),
+                                "__interrupt__": list(active_interrupts),
+                            }
+                            return await self._persist_graph_outcome(
+                                run_id, run.namespace, reconciled_state
+                            )
+                    elif snapshot is not None and not snapshot.next and snapshot.values:
+                        logger.warning(
+                            "Checkpoint for run=%s already reached terminal state; reconciling "
+                            "without re-applying decision=%s",
+                            run_id,
+                            decision_id,
+                        )
+                        return await self._persist_graph_outcome(
+                            run_id, run.namespace, dict(snapshot.values)
+                        )
+
+                await self._verify_lease_before_graph(run_id, lease_lost_event=lease_lost_event)
+
                 resume_cmd = Command(
                     resume={"action": action, "reviewer": reviewer, "feedback": feedback}
                 )
