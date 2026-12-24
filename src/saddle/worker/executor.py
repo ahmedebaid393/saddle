@@ -758,6 +758,7 @@ class LangGraphRunExecutor:
                 )
                 return run
 
+            is_recovery_resume = decision_id is not None and run.pending_decision_id == decision_id
             bound_interrupt_id = expected_interrupt_id
             if decision_id is not None:
                 claim_dec = getattr(self._run_store, "claim_decision_for_resume", None)
@@ -831,9 +832,46 @@ class LangGraphRunExecutor:
                     active_interrupts = getattr(snapshot, "interrupts", None) or ()
                     if active_interrupts:
                         active_interrupt_id = _extract_interrupt_id(active_interrupts)
-                        if (
-                            bound_interrupt_id is not None
-                            and active_interrupt_id is not None
+                        if bound_interrupt_id is None:
+                            if is_recovery_resume or active_interrupt_id is None:
+                                reason = (
+                                    "Unrecoverable legacy HITL resume: original interrupt_id "
+                                    "is missing; refusing to apply decision to active checkpoint"
+                                )
+                                logger.error(
+                                    "Run %s failed closed on resume decision=%s: %s",
+                                    run_id,
+                                    decision_id,
+                                    reason,
+                                )
+                                failed = await self._update_run_owned(
+                                    run_id,
+                                    status="failed",
+                                    final_output={"error": reason},
+                                )
+                                await self._publisher.emit(
+                                    run_id,
+                                    event_type="run.failed",
+                                    node_name="hitl_gate",
+                                    payload={
+                                        "error": reason,
+                                        "decision_id": str(decision_id) if decision_id else None,
+                                        "reason_code": "legacy_decision_missing_interrupt_id",
+                                    },
+                                )
+                                return failed
+                            if decision_id is not None:
+                                bind_fn = getattr(self._run_store, "bind_decision_interrupt", None)
+                                if bind_fn is not None:
+                                    await bind_fn(
+                                        run_id,
+                                        decision_id,
+                                        active_interrupt_id,
+                                        expected_lease_owner=self._worker_id,
+                                    )
+                            bound_interrupt_id = active_interrupt_id
+                        elif (
+                            active_interrupt_id is not None
                             and active_interrupt_id != bound_interrupt_id
                         ):
                             logger.warning(

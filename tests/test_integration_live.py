@@ -394,6 +394,13 @@ async def test_live_postgres_worker_lease_recovery_and_outbox_skip_locked() -> N
 
         # 3. Consumed HITL decision CANNOT be claimed twice
         async with local_session_factory() as s:
+            await s.execute(
+                update(GovernanceRun)
+                .where(GovernanceRun.id == run_id)
+                .values(current_interrupt_id="it-int-1")
+            )
+            await s.commit()
+        async with local_session_factory() as s:
             repo = RunRepository(s)
             await repo.create_decision_with_event(
                 HumanDecision(
@@ -402,6 +409,7 @@ async def test_live_postgres_worker_lease_recovery_and_outbox_skip_locked() -> N
                     reviewer="alice",
                     action="approve",
                     feedback="ok",
+                    interrupt_id="it-int-1",
                 ),
                 event_payload={"action": "approve"},
             )
@@ -786,5 +794,346 @@ async def test_live_postgres_legacy_migration_and_configurable_ttl_recovery() ->
         await _run_alembic("upgrade", "head")
         async with local_session_factory() as s:
             await s.execute(delete(GovernanceRun).where(GovernanceRun.tenant_id == tenant_id))
+            await s.commit()
+        await local_engine.dispose()
+
+
+@pytest.mark.integration
+async def test_live_postgres_legacy_null_interrupt_migration_and_fail_closed_recovery() -> None:
+    """Real Alembic + Postgres + LangGraph test for legacy NULL interrupt IDs."""
+    from langgraph.checkpoint.memory import MemorySaver
+    from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
+    from pydantic_ai.models.function import AgentInfo, FunctionModel
+    from sqlalchemy import text
+
+    from saddle.db.models import HumanDecision
+    from saddle.worker import LangGraphRunExecutor, RunEventPublisher
+
+    settings = get_settings()
+    tenant_id = f"it-legacy-int-{uuid.uuid4().hex[:8]}"
+    other_tenant_id = f"it-other-int-{uuid.uuid4().hex[:8]}"
+    legacy_wait_run_id = uuid.uuid4()
+    legacy_wait_dec_id = uuid.uuid4()
+    legacy_consumed_run_id = uuid.uuid4()
+    legacy_consumed_dec_id = uuid.uuid4()
+    normal_run_id = uuid.uuid4()
+    normal_dec_id = uuid.uuid4()
+    other_run_id = uuid.uuid4()
+    local_engine = create_async_engine(settings.database_url, pool_size=4, max_overflow=2)
+    local_session_factory = async_sessionmaker(
+        local_engine, class_=AsyncSession, expire_on_commit=False
+    )
+
+    async def _run_alembic(*args: str) -> None:
+        proc = await asyncio.create_subprocess_exec(
+            "uv",
+            "run",
+            "--no-sync",
+            "alembic",
+            *args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await proc.communicate()
+        assert proc.returncode == 0, (
+            f"alembic {' '.join(args)} failed ({proc.returncode}): "
+            f"{stdout.decode()} {stderr.decode()}"
+        )
+
+    def _draft_fn(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="final_result",
+                    args={
+                        "draft_response": "Draft refund response",
+                        "proposed_tool_calls": [],
+                        "reasoning": "Needs approval",
+                    },
+                )
+            ]
+        )
+
+    def _judge_fn(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="final_result",
+                    args={
+                        "verdict": "needs_review",
+                        "risk_score": 0.75,
+                        "grounding_score": 0.9,
+                        "policy_violations": ["refund_over_50"],
+                        "rationale": "Requires supervisor approval",
+                    },
+                )
+            ]
+        )
+
+    checkpointer = MemorySaver()
+
+    try:
+        # 1. Downgrade to d4e6f8a0b288 (pre-e5f7a9b1c399, no interrupt_id columns)
+        await _run_alembic("downgrade", "d4e6f8a0b288")
+
+        # Insert a legacy waiting_approval run and a legacy running run with consumed decision
+        async with local_session_factory() as s:
+            await s.execute(
+                text(
+                    """
+                    INSERT INTO governance_runs (
+                        id, tenant_id, namespace, input_payload, status,
+                        revision_count, execution_attempts, side_effect_in_progress,
+                        created_at, updated_at
+                    ) VALUES
+                    (
+                        :wait_id, :tenant_id, 'support',
+                        '{"message":"Refund $100"}'::jsonb, 'waiting_approval',
+                        0, 0, false, NOW(), NOW()
+                    ),
+                    (
+                        :cons_id, :tenant_id, 'support',
+                        '{"message":"Refund $200"}'::jsonb, 'running',
+                        0, 0, false, NOW() - INTERVAL '10 minutes', NOW() - INTERVAL '10 minutes'
+                    ),
+                    (
+                        :other_id, :other_tenant, 'support',
+                        '{"message":"Other tenant"}'::jsonb, 'queued',
+                        0, 0, false, NOW(), NOW()
+                    )
+                    """
+                ),
+                {
+                    "wait_id": str(legacy_wait_run_id),
+                    "cons_id": str(legacy_consumed_run_id),
+                    "other_id": str(other_run_id),
+                    "tenant_id": tenant_id,
+                    "other_tenant": other_tenant_id,
+                },
+            )
+            await s.execute(
+                text(
+                    """
+                    INSERT INTO human_decisions (
+                        id, run_id, reviewer, action, feedback, consumed_at, created_at
+                    ) VALUES (
+                        :dec_id, :run_id, 'alice', 'revise', 'Old legacy feedback',
+                        NOW() - INTERVAL '10 minutes', NOW() - INTERVAL '10 minutes'
+                    )
+                    """
+                ),
+                {"dec_id": str(legacy_consumed_dec_id), "run_id": str(legacy_consumed_run_id)},
+            )
+            await s.execute(
+                text(
+                    """
+                    UPDATE governance_runs
+                    SET pending_decision_id = :dec_id,
+                        lease_owner = 'dead-worker',
+                        lease_expires_at = NOW() - INTERVAL '5 minutes'
+                    WHERE id = :run_id
+                    """
+                ),
+                {"dec_id": str(legacy_consumed_dec_id), "run_id": str(legacy_consumed_run_id)},
+            )
+            await s.commit()
+
+        # 2. Upgrade to head (adds nullable current_interrupt_id & interrupt_id)
+        await _run_alembic("upgrade", "head")
+
+        # 3. Legacy waiting_approval run with NULL interrupt_id: create checkpoint pause
+        #    and submit a fresh decision -> safely binds to active checkpoint interrupt!
+        async with local_session_factory() as s:
+            repo = RunRepository(s)
+            pre_wait = await repo.get_by_id(legacy_wait_run_id, tenant_id=tenant_id, fresh=True)
+            assert pre_wait is not None
+            assert pre_wait.current_interrupt_id is None
+
+            # Seed the LangGraph checkpoint at an interrupt for legacy_wait_run_id
+            executor = LangGraphRunExecutor(
+                run_store=repo,  # type: ignore[arg-type]
+                provider_store=object(),  # type: ignore[arg-type]
+                publisher=RunEventPublisher(store=repo),  # type: ignore[arg-type]
+                settings=settings,
+                checkpointer=checkpointer,
+                draft_model_override=FunctionModel(_draft_fn),
+                judge_model_override=FunctionModel(_judge_fn),
+                worker_id="w-legacy-bind",
+            )
+            graph = executor._build_graph(
+                run_id=legacy_wait_run_id,
+                draft_model=FunctionModel(_draft_fn),
+                judge_model=FunctionModel(_judge_fn),
+                provider_label="test",
+                model_name="test",
+            )
+            cfg = {"configurable": {"thread_id": str(legacy_wait_run_id)}}
+            paused = await graph.ainvoke(
+                {
+                    "run_id": str(legacy_wait_run_id),
+                    "tenant_id": tenant_id,
+                    "namespace": "support",
+                    "input_payload": {"message": "Refund $100"},
+                    "revision_count": 0,
+                },
+                config=cfg,
+            )
+            expected_int_id = str(paused["__interrupt__"][0].id)
+
+            # Submit fresh decision with NULL interrupt_id (as on legacy waiting run)
+            await repo.create_decision_with_event(
+                HumanDecision(
+                    id=legacy_wait_dec_id,
+                    run_id=legacy_wait_run_id,
+                    reviewer="bob",
+                    action="approve",
+                    feedback="Looks good",
+                    interrupt_id=None,
+                ),
+                event_payload={"action": "approve"},
+                enqueue_outbox=False,
+            )
+            out = await executor.resume(
+                legacy_wait_run_id,
+                action="approve",
+                reviewer="bob",
+                feedback="Looks good",
+                decision_id=legacy_wait_dec_id,
+                expected_interrupt_id=None,
+            )
+            assert out.status == "completed"
+            bound_dec = await repo.get_decision(legacy_wait_dec_id)
+            assert bound_dec is not None
+            assert bound_dec.interrupt_id == expected_int_id
+
+        # 4 & 5. Legacy running run with already-consumed decision & NULL interrupt_id:
+        #        fails closed explicitly instead of replaying onto a newer interrupt!
+        async with local_session_factory() as s:
+            repo = RunRepository(s)
+            executor = LangGraphRunExecutor(
+                run_store=repo,  # type: ignore[arg-type]
+                provider_store=object(),  # type: ignore[arg-type]
+                publisher=RunEventPublisher(store=repo),  # type: ignore[arg-type]
+                settings=settings,
+                checkpointer=checkpointer,
+                draft_model_override=FunctionModel(_draft_fn),
+                judge_model_override=FunctionModel(_judge_fn),
+                worker_id="w-legacy-failclosed",
+            )
+            # Even if checkpoint has an active (different) interrupt, it must NOT be resumed.
+            graph = executor._build_graph(
+                run_id=legacy_consumed_run_id,
+                draft_model=FunctionModel(_draft_fn),
+                judge_model=FunctionModel(_judge_fn),
+                provider_label="test",
+                model_name="test",
+            )
+            await graph.ainvoke(
+                {
+                    "run_id": str(legacy_consumed_run_id),
+                    "tenant_id": tenant_id,
+                    "namespace": "support",
+                    "input_payload": {"message": "Refund $200"},
+                    "revision_count": 1,
+                },
+                config={"configurable": {"thread_id": str(legacy_consumed_run_id)}},
+            )
+            res = await executor.resume(
+                legacy_consumed_run_id,
+                action="revise",
+                reviewer="alice",
+                feedback="Old legacy feedback",
+                decision_id=legacy_consumed_dec_id,
+                expected_interrupt_id=None,
+            )
+            assert res.status == "failed"
+            assert res.pending_decision_id is None
+            events = await repo.list_events(legacy_consumed_run_id)
+            assert any(
+                e.event_type == "run.failed"
+                and e.payload.get("reason_code") == "legacy_decision_missing_interrupt_id"
+                for e in events
+            )
+
+        # 6. Normal recovery still works for decisions with valid matching interrupt_id
+        async with local_session_factory() as s:
+            repo = RunRepository(s)
+            await repo.create_with_event(
+                GovernanceRun(
+                    id=normal_run_id,
+                    tenant_id=tenant_id,
+                    namespace="support",
+                    input_payload={"message": "Refund $150"},
+                    status="queued",
+                ),
+                event_type="run.queued",
+                event_payload={},
+                enqueue_outbox=False,
+            )
+            executor = LangGraphRunExecutor(
+                run_store=repo,  # type: ignore[arg-type]
+                provider_store=object(),  # type: ignore[arg-type]
+                publisher=RunEventPublisher(store=repo),  # type: ignore[arg-type]
+                settings=settings,
+                checkpointer=checkpointer,
+                draft_model_override=FunctionModel(_draft_fn),
+                judge_model_override=FunctionModel(_judge_fn),
+                worker_id="w-normal-1",
+            )
+            paused_run = await executor.execute(normal_run_id)
+            assert paused_run.status == "waiting_approval"
+            assert paused_run.current_interrupt_id is not None
+
+            await repo.create_decision_with_event(
+                HumanDecision(
+                    id=normal_dec_id,
+                    run_id=normal_run_id,
+                    reviewer="carol",
+                    action="approve",
+                    feedback="Valid match",
+                    interrupt_id=paused_run.current_interrupt_id,
+                ),
+                event_payload={"action": "approve"},
+                enqueue_outbox=False,
+            )
+            # 7. Cross-run and cross-tenant claims remain rejected
+            cross_run = await repo.claim_decision_for_resume(
+                other_run_id, normal_dec_id, tenant_id=other_tenant_id, worker_id="w-bad"
+            )
+            assert cross_run is None
+            cross_tenant = await repo.claim_decision_for_resume(
+                normal_run_id, normal_dec_id, tenant_id=other_tenant_id, worker_id="w-bad"
+            )
+            assert cross_tenant is None
+
+            # Simulate initial claim & crash before graph resume, then recover normally
+            first_claim = await repo.claim_decision_for_resume(
+                normal_run_id, normal_dec_id, tenant_id=tenant_id, worker_id="w-normal-dead"
+            )
+            assert first_claim is not None
+            await s.execute(
+                update(GovernanceRun)
+                .where(GovernanceRun.id == normal_run_id)
+                .values(lease_expires_at=datetime.now(UTC) - timedelta(seconds=10))
+            )
+            await s.commit()
+
+            recovered_out = await executor.resume(
+                normal_run_id,
+                action="approve",
+                reviewer="carol",
+                feedback="Valid match",
+                decision_id=normal_dec_id,
+                expected_interrupt_id=paused_run.current_interrupt_id,
+            )
+            assert recovered_out.status == "completed"
+    finally:
+        await _run_alembic("upgrade", "head")
+        async with local_session_factory() as s:
+            await s.execute(
+                delete(GovernanceRun).where(
+                    GovernanceRun.tenant_id.in_([tenant_id, other_tenant_id])
+                )
+            )
             await s.commit()
         await local_engine.dispose()
