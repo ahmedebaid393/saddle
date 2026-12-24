@@ -65,10 +65,12 @@ class _LeaseFakeRunStore:
                 return None
             expired = r.lease_expires_at is None or r.lease_expires_at <= now
             if r.status == "queued" or (r.status == "running" and expired):
+                is_reclaim = r.status == "running" and expired
                 r.status = "running"
                 r.lease_owner = worker_id
                 r.lease_expires_at = now + timedelta(seconds=lease_ttl_seconds)
-                r.execution_attempts = int(r.execution_attempts or 0) + 1
+                if is_reclaim:
+                    r.execution_attempts = int(r.execution_attempts or 0) + 1
                 r.updated_at = now
                 return r
             return None
@@ -157,7 +159,7 @@ async def test_unexpired_lease_cannot_be_stolen_and_expired_lease_is_reclaimed_b
     )
     assert claimed_a is not None
     assert run.lease_owner == "worker-a"
-    assert run.execution_attempts == 1
+    assert run.execution_attempts == 0  # Initial queued claim does NOT consume recovery budget
 
     # Unexpired lease CANNOT be stolen by Worker B
     assert (
@@ -176,7 +178,7 @@ async def test_unexpired_lease_cannot_be_stolen_and_expired_lease_is_reclaimed_b
     winners = [r for r in results if r is not None]
     assert len(winners) == 1
     assert run.lease_owner in ("worker-b", "worker-c")
-    assert run.execution_attempts == 2
+    assert run.execution_attempts == 1  # Reclaim of expired running lease increments recovery count
 
     # Stale Worker A CANNOT renew or update run after losing lease
     assert await store.renew_lease(run.id, worker_id="worker-a") is False

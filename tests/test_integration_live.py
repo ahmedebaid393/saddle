@@ -414,11 +414,110 @@ async def test_live_postgres_worker_lease_recovery_and_outbox_skip_locked() -> N
             assert d1 is not None
             assert d1.consumed_at is not None
 
-            # Second attempt to claim the exact same decision fails!
+            # Legitimate HITL resume does NOT consume worker crash/recovery retry budget
+            r_hitl = await repo.get_by_id(run_id, tenant_id=tenant_id, fresh=True)
+            assert r_hitl is not None
+            assert r_hitl.pending_decision_id == decision_id
+            attempts_before_crash = int(r_hitl.execution_attempts or 0)
+
+            # Second attempt while lease is live is rejected
             d2 = await repo.claim_decision_for_resume(
                 run_id, decision_id, tenant_id=tenant_id, worker_id="w-hitl-2"
             )
             assert d2 is None
+
+            # Cross-tenant decision claim is rejected
+            d_cross = await repo.claim_decision_for_resume(
+                run_id, decision_id, tenant_id="other-tenant", worker_id="w-hitl-3"
+            )
+            assert d_cross is None
+
+        # 4. Issue 2: Crash after decision consumption -> reaper requeues `resume_run`
+        #    (NOT `execute_run`) carrying the EXACT original pending_decision_id!
+        async with local_session_factory() as s:
+            await s.execute(
+                update(GovernanceRun)
+                .where(GovernanceRun.id == run_id)
+                .values(lease_expires_at=datetime.now(UTC) - timedelta(seconds=30))
+            )
+            await s.commit()
+
+        async with local_session_factory() as s:
+            repo = RunRepository(s)
+            requeued, _ = await repo.reap_expired_leases(max_attempts=3)
+            assert requeued >= 1
+            r_after = await repo.get_by_id(run_id, tenant_id=tenant_id, fresh=True)
+            assert r_after is not None
+            assert r_after.status == "queued"
+            assert r_after.pending_decision_id == decision_id
+            assert r_after.execution_attempts == attempts_before_crash + 1
+
+            # Recovery resumes using the EXACT original decision_id
+            d_rec = await repo.claim_decision_for_resume(
+                run_id, decision_id, tenant_id=tenant_id, worker_id="w-hitl-recovery"
+            )
+            assert d_rec is not None and d_rec.id == decision_id
+
+        # 5. Issue 3: Legacy NULL lease_expires_at runs (recent untouched, stale recovered)
+        legacy_recent_id = uuid.uuid4()
+        legacy_stale_id = uuid.uuid4()
+        now = datetime.now(UTC)
+        async with local_session_factory() as s:
+            s.add(
+                GovernanceRun(
+                    id=legacy_recent_id,
+                    tenant_id=tenant_id,
+                    namespace="support",
+                    input_payload={"message": "legacy recent"},
+                    status="running",
+                    lease_owner=None,
+                    lease_expires_at=None,
+                    updated_at=now - timedelta(seconds=20),
+                )
+            )
+            s.add(
+                GovernanceRun(
+                    id=legacy_stale_id,
+                    tenant_id=tenant_id,
+                    namespace="support",
+                    input_payload={"message": "legacy stale"},
+                    status="running",
+                    lease_owner=None,
+                    lease_expires_at=None,
+                    updated_at=now - timedelta(seconds=600),
+                )
+            )
+            await s.commit()
+
+        async with local_session_factory() as s:
+            repo = RunRepository(s)
+            await repo.reap_expired_leases(max_attempts=3, legacy_cutoff_seconds=180)
+            r_recent = await repo.get_by_id(legacy_recent_id, tenant_id=tenant_id, fresh=True)
+            r_stale = await repo.get_by_id(legacy_stale_id, tenant_id=tenant_id, fresh=True)
+            assert r_recent is not None and r_recent.status == "running"
+            assert r_stale is not None and r_stale.status == "queued"
+
+        # 6. Issue 4: Unknown cloud pricing reconciliation preserves nonzero reservation
+        async with local_session_factory() as s:
+            from saddle.db.models import BudgetReservation
+            from saddle.repositories.budgets import BudgetReservationRepository
+
+            b_repo = BudgetReservationRepository(s)
+            await b_repo.reserve_for_run(
+                tenant_id=tenant_id,
+                namespace="support",
+                run_id=legacy_stale_id,
+                estimated_usd=1.25,
+                monthly_budget_usd=100.0,
+            )
+            rec = await b_repo.reconcile_run(legacy_stale_id, actual_usd=0.0, unknown_pricing=True)
+            assert rec is not None
+            assert rec.status == "reconciled"
+            assert rec.actual_usd == 1.25
+            await s.execute(
+                delete(BudgetReservation).where(BudgetReservation.run_id == legacy_stale_id)
+            )
+            await s.commit()
     finally:
         async with local_session_factory() as s:
             await s.execute(

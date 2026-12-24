@@ -2,7 +2,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -74,27 +74,28 @@ class RunRepository:
         Safety invariants:
           - Unexpired `running` leases cannot be stolen.
           - Runs with `side_effect_in_progress = true` are NEVER blindly reclaimed.
+          - `execution_attempts` counts ONLY worker crash/recovery attempts (reclaiming an
+            expired `running` lease), NOT legitimate initial claims or HITL resumes.
           - Runs at or above `max_attempts` are NEVER reclaimed.
           - Exactly one competing worker succeeds via Postgres row-level locking on UPDATE.
         """
         now = datetime.now(UTC)
         lease_expiry = now + timedelta(seconds=lease_ttl_seconds)
-        claimable = or_(
-            GovernanceRun.status == "queued",
-            and_(
-                GovernanceRun.status == "running",
-                or_(
-                    GovernanceRun.lease_expires_at.is_(None),
-                    GovernanceRun.lease_expires_at <= now,
-                ),
+        is_reclaim = and_(
+            GovernanceRun.status == "running",
+            or_(
+                GovernanceRun.lease_expires_at.is_(None),
+                GovernanceRun.lease_expires_at <= now,
             ),
         )
+        claimable = or_(GovernanceRun.status == "queued", is_reclaim)
         stmt = (
             update(GovernanceRun)
             .where(
                 GovernanceRun.id == run_id,
                 GovernanceRun.tenant_id == tenant_id,
                 claimable,
+                GovernanceRun.pending_decision_id.is_(None),
                 GovernanceRun.side_effect_in_progress.is_(False),
                 GovernanceRun.execution_attempts < max_attempts,
             )
@@ -102,7 +103,10 @@ class RunRepository:
                 status="running",
                 lease_owner=worker_id,
                 lease_expires_at=lease_expiry,
-                execution_attempts=GovernanceRun.execution_attempts + 1,
+                execution_attempts=case(
+                    (is_reclaim, GovernanceRun.execution_attempts + 1),
+                    else_=GovernanceRun.execution_attempts,
+                ),
                 updated_at=now,
             )
             .returning(GovernanceRun)
@@ -165,24 +169,40 @@ class RunRepository:
         self,
         *,
         max_attempts: int = DEFAULT_MAX_EXECUTION_ATTEMPTS,
+        legacy_cutoff_seconds: int = DEFAULT_LEASE_TTL_SECONDS,
         limit: int = 50,
         now: datetime | None = None,
     ) -> tuple[int, int]:
-        """Recover expired `running` leases safely without duplicating side effects.
+        """Recover expired `running` leases (including legacy NULL leases) safely.
+
+        - Legacy `running` rows with `lease_expires_at IS NULL` are only reclaimed when
+          `updated_at <= now - legacy_cutoff_seconds` so live workers are never interrupted.
+        - If `pending_decision_id` is set, recovery enqueues a `resume_run` outbox job
+          carrying the EXACT original decision instead of an ordinary `execute_run`.
+        - Runs with `side_effect_in_progress = true` or retry exhaustion fail explicitly.
 
         Returns `(requeued, failed)` counts.
         """
         ts = now or datetime.now(UTC)
+        legacy_cutoff = ts - timedelta(seconds=legacy_cutoff_seconds)
         rows = list(
             (
                 await self._db.scalars(
                     select(GovernanceRun)
                     .where(
                         GovernanceRun.status == "running",
-                        GovernanceRun.lease_expires_at.is_not(None),
-                        GovernanceRun.lease_expires_at <= ts,
+                        or_(
+                            and_(
+                                GovernanceRun.lease_expires_at.is_not(None),
+                                GovernanceRun.lease_expires_at <= ts,
+                            ),
+                            and_(
+                                GovernanceRun.lease_expires_at.is_(None),
+                                GovernanceRun.updated_at <= legacy_cutoff,
+                            ),
+                        ),
                     )
-                    .order_by(GovernanceRun.lease_expires_at.asc())
+                    .order_by(GovernanceRun.updated_at.asc())
                     .limit(limit)
                     .with_for_update(skip_locked=True)
                 )
@@ -191,6 +211,7 @@ class RunRepository:
         requeued = 0
         failed = 0
         for run in rows:
+            is_legacy = run.lease_expires_at is None
             if run.side_effect_in_progress:
                 reason = (
                     "Worker lease expired during external tool execution; "
@@ -199,6 +220,7 @@ class RunRepository:
                 run.status = "failed"
                 run.lease_owner = None
                 run.lease_expires_at = None
+                run.pending_decision_id = None
                 run.final_output = {"error": reason}
                 run.updated_at = ts
                 self._db.add(
@@ -206,18 +228,24 @@ class RunRepository:
                         run_id=run.id,
                         event_type="run.failed",
                         node_name="lease_reaper",
-                        payload={"error": reason, "attempts": run.execution_attempts},
+                        payload={
+                            "error": reason,
+                            "attempts": run.execution_attempts,
+                            "legacy_null_lease": is_legacy,
+                        },
                     )
                 )
                 failed += 1
-            elif run.execution_attempts >= max_attempts:
+            elif int(run.execution_attempts or 0) + 1 >= max_attempts:
                 reason = (
                     f"Maximum worker execution attempts ({max_attempts}) exceeded "
                     "after lease expiry"
                 )
+                run.execution_attempts = int(run.execution_attempts or 0) + 1
                 run.status = "failed"
                 run.lease_owner = None
                 run.lease_expires_at = None
+                run.pending_decision_id = None
                 run.final_output = {"error": reason}
                 run.updated_at = ts
                 self._db.add(
@@ -225,28 +253,49 @@ class RunRepository:
                         run_id=run.id,
                         event_type="run.failed",
                         node_name="lease_reaper",
-                        payload={"error": reason, "attempts": run.execution_attempts},
+                        payload={
+                            "error": reason,
+                            "attempts": run.execution_attempts,
+                            "legacy_null_lease": is_legacy,
+                        },
                     )
                 )
                 failed += 1
             else:
+                run.execution_attempts = int(run.execution_attempts or 0) + 1
                 run.status = "queued"
                 run.lease_owner = None
                 run.lease_expires_at = None
                 run.updated_at = ts
+                if run.pending_decision_id is not None:
+                    job_type = "resume_run"
+                    dedup_key = (
+                        f"resume:{run.id}:{run.pending_decision_id}:retry:{run.execution_attempts}"
+                    )
+                    decision_id = run.pending_decision_id
+                else:
+                    job_type = "execute_run"
+                    dedup_key = f"run:{run.id}:retry:{run.execution_attempts}"
+                    decision_id = None
                 self._db.add(
                     RunEvent(
                         run_id=run.id,
                         event_type="run.lease_requeued",
                         node_name="lease_reaper",
-                        payload={"attempts": run.execution_attempts},
+                        payload={
+                            "attempts": run.execution_attempts,
+                            "recovery_job_type": job_type,
+                            "pending_decision_id": str(decision_id) if decision_id else None,
+                            "legacy_null_lease": is_legacy,
+                        },
                     )
                 )
                 self._db.add(
                     OutboxJob(
-                        job_type="execute_run",
-                        dedup_key=f"run:{run.id}:retry:{run.execution_attempts}",
+                        job_type=job_type,
+                        dedup_key=dedup_key,
                         run_id=run.id,
+                        decision_id=decision_id,
                         status="pending",
                     )
                 )
@@ -275,13 +324,27 @@ class RunRepository:
           - Transitions `run.status` -> `running`, sets lease ownership, and stamps
             `decision.consumed_at` in one atomic transaction.
         """
+        now = datetime.now(UTC)
         run = await self.get_by_id_for_update(run_id, tenant_id=tenant_id)
-        if (
-            run is None
-            or run.status != "queued"
-            or run.side_effect_in_progress
-            or run.execution_attempts >= max_attempts
-        ):
+        if run is None or run.side_effect_in_progress:
+            await self._db.rollback()
+            return None
+
+        is_reclaim_same_decision = (
+            run.status == "running"
+            and run.pending_decision_id == decision_id
+            and (run.lease_expires_at is None or run.lease_expires_at <= now)
+        )
+        is_requeued_same_decision = (
+            run.status == "queued" and run.pending_decision_id == decision_id
+        )
+        is_fresh_resume = run.status == "queued" and run.pending_decision_id is None
+
+        if not (is_fresh_resume or is_requeued_same_decision or is_reclaim_same_decision):
+            await self._db.rollback()
+            return None
+
+        if is_reclaim_same_decision and int(run.execution_attempts or 0) >= max_attempts:
             await self._db.rollback()
             return None
 
@@ -293,7 +356,13 @@ class RunRepository:
             )
             .with_for_update()
         )
-        if decision is None or decision.consumed_at is not None:
+        if decision is None:
+            await self._db.rollback()
+            return None
+
+        # A decision may only be consumed once normally, OR recovered using the exact
+        # durable `run.pending_decision_id` after a worker crash before persistence.
+        if is_fresh_resume and decision.consumed_at is not None:
             await self._db.rollback()
             return None
 
@@ -307,12 +376,15 @@ class RunRepository:
             await self._db.rollback()
             return None
 
-        now = datetime.now(UTC)
-        decision.consumed_at = now
+        if decision.consumed_at is None:
+            decision.consumed_at = now
+        if is_reclaim_same_decision:
+            run.execution_attempts = int(run.execution_attempts or 0) + 1
+        # Legitimate HITL resumes do NOT consume the worker crash/recovery retry budget.
         run.status = "running"
+        run.pending_decision_id = decision.id
         run.lease_owner = worker_id
         run.lease_expires_at = now + timedelta(seconds=lease_ttl_seconds)
-        run.execution_attempts = int(run.execution_attempts or 0) + 1
         run.updated_at = now
         await self._db.commit()
         await self._db.refresh(decision)
@@ -458,6 +530,7 @@ class RunRepository:
             run.lease_owner = None
             run.lease_expires_at = None
             run.side_effect_in_progress = False
+            run.pending_decision_id = None
 
         await self._db.commit()
         await self._db.refresh(run)

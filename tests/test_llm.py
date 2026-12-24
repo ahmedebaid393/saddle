@@ -190,7 +190,8 @@ def test_build_model_normalizes_ollama_url() -> None:
 def test_estimate_cost_usd_and_accumulator() -> None:
     assert estimate_cost_usd("ollama", "qwen2.5:7b", 10_000, 5_000) == 0.0
     assert estimate_cost_usd("test", "test", 10_000, 5_000) == 0.0
-    assert estimate_cost_usd("openai", "unknown-model", 10_000, 5_000) == 0.0
+    # Unknown cloud models apply conservative fallback pricing ($5/1M in, $25/1M out).
+    assert estimate_cost_usd("openai", "unknown-model", 10_000, 5_000) == pytest.approx(0.175)
 
     # Longest prefix match: gpt-4o-mini must not match gpt-4o
     mini_cost = estimate_cost_usd("openai", "gpt-4o-mini-2024-07-18", 1_000_000, 1_000_000)

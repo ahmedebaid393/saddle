@@ -1,14 +1,24 @@
+import logging
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from prometheus_client import Counter
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models import Model
 from pydantic_ai.settings import ModelSettings
 
 from saddle.schemas.providers import ProviderType
+
+logger = logging.getLogger(__name__)
+
+UNKNOWN_MODEL_PRICING_FALLBACKS_TOTAL = Counter(
+    "saddle_unknown_model_pricing_fallbacks_total",
+    "Times conservative fallback pricing was applied to an unknown cloud model",
+    ["provider", "model"],
+)
 
 type TrackedProvider = ProviderType | Literal["test"]
 
@@ -189,7 +199,16 @@ def estimate_cost_usd(
 
     pricing = _lookup_pricing(model)
     if pricing is None:
-        return 0.0
+        UNKNOWN_MODEL_PRICING_FALLBACKS_TOTAL.labels(provider=provider, model=model).inc()
+        logger.warning(
+            "Unknown cloud model pricing; applying conservative fallback "
+            "(provider=%s, model=%s, in_per_1m=$%.2f, out_per_1m=$%.2f)",
+            provider,
+            model,
+            CONSERVATIVE_UNKNOWN_CLOUD_PRICING.input_per_1m_usd,
+            CONSERVATIVE_UNKNOWN_CLOUD_PRICING.output_per_1m_usd,
+        )
+        pricing = CONSERVATIVE_UNKNOWN_CLOUD_PRICING
 
     cost = (input_tokens / 1_000_000) * pricing.input_per_1m_usd + (
         output_tokens / 1_000_000

@@ -240,7 +240,8 @@ async def recover_expired_leases(ctx: dict[str, Any]) -> dict[str, int]:
     async with session_factory() as session:
         repo = RunRepository(session)
         requeued, failed = await repo.reap_expired_leases(
-            max_attempts=settings.worker_max_execution_attempts
+            max_attempts=settings.worker_max_execution_attempts,
+            legacy_cutoff_seconds=settings.worker_lease_ttl_seconds,
         )
         if requeued or failed:
             logger.warning(

@@ -362,9 +362,21 @@ class LangGraphRunExecutor:
         )
         if final_status in ("completed", "blocked"):
             if self._budget_ledger is not None:
-                await self._budget_ledger.reconcile_run(
-                    run_id, actual_usd=accumulator.estimated_cost_usd
+                is_cloud = any(
+                    m.get("provider") in ("openai", "anthropic", "gemini")
+                    for m in result_state.get("metrics", [])
+                    if isinstance(m, dict)
                 )
+                try:
+                    await self._budget_ledger.reconcile_run(
+                        run_id,
+                        actual_usd=accumulator.estimated_cost_usd,
+                        unknown_pricing=(is_cloud and accumulator.estimated_cost_usd <= 0.0),
+                    )
+                except TypeError:
+                    await self._budget_ledger.reconcile_run(
+                        run_id, actual_usd=accumulator.estimated_cost_usd
+                    )
             await self._publisher.emit(
                 run_id,
                 event_type=f"run.{final_status}",
@@ -420,6 +432,29 @@ class LangGraphRunExecutor:
                     claimed = await claim_fn(run_id, tenant_id=getattr(run, "tenant_id", "default"))
                 if claimed is None:
                     refreshed = await self._load_run_internal(run_id)
+                    max_attempts = getattr(self._settings, "worker_max_execution_attempts", 3)
+                    if (
+                        refreshed is not None
+                        and refreshed.status == "queued"
+                        and int(refreshed.execution_attempts or 0) >= max_attempts
+                    ):
+                        reason = (
+                            f"Maximum worker recovery attempts ({max_attempts}) exceeded; "
+                            "marking queued run as failed"
+                        )
+                        logger.error("Run %s exhausted recovery budget: %s", run_id, reason)
+                        await self._run_store.update_run(
+                            run_id,
+                            status="failed",
+                            final_output={"error": reason},
+                        )
+                        await self._publisher.emit(
+                            run_id,
+                            event_type="run.failed",
+                            node_name="worker",
+                            payload={"error": reason, "attempts": refreshed.execution_attempts},
+                        )
+                        return await self._load_run_internal(run_id) or refreshed
                     logger.info(
                         "Skipping execute: run=%s already claimed/non-recoverable (status=%s)",
                         run_id,
@@ -516,8 +551,15 @@ class LangGraphRunExecutor:
             if run is None:
                 raise ValueError(f"Governance run {run_id} not found")
 
-            # Resume requires expected `queued` state after a human decision commit.
-            if run.status != "queued":
+            # Resume requires `queued` state OR an expired `running` lease holding the exact
+            # same `pending_decision_id` after a worker crash before persistence.
+            is_expired_same_decision = (
+                run.status == "running"
+                and decision_id is not None
+                and run.pending_decision_id == decision_id
+                and (run.lease_expires_at is None or run.lease_expires_at <= datetime.now(UTC))
+            )
+            if run.status != "queued" and not is_expired_same_decision:
                 logger.info(
                     "Skipping resume for run=%s in unexpected status=%s (expected 'queued')",
                     run_id,

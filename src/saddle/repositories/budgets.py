@@ -51,6 +51,7 @@ class BudgetLedger(Protocol):
         run_id: uuid.UUID,
         *,
         actual_usd: float,
+        unknown_pricing: bool = False,
     ) -> BudgetReservation | None: ...
 
     async def release_run(self, run_id: uuid.UUID) -> BudgetReservation | None: ...
@@ -244,13 +245,19 @@ class BudgetReservationRepository:
         run_id: uuid.UUID,
         *,
         actual_usd: float,
+        unknown_pricing: bool = False,
     ) -> BudgetReservation | None:
         reservation = await self._db.scalar(
             select(BudgetReservation).where(BudgetReservation.run_id == run_id).with_for_update()
         )
         if reservation is None:
             return None
-        reservation.actual_usd = round(max(0.0, actual_usd), 6)
+        normalized = round(max(0.0, actual_usd), 6)
+        if unknown_pricing and normalized <= 0.0 and reservation.reserved_usd > 0.0:
+            # Never silently erase a nonzero reservation when cloud cost is unavailable.
+            reservation.actual_usd = reservation.reserved_usd
+        else:
+            reservation.actual_usd = normalized
         reservation.status = "reconciled"
         reservation.updated_at = datetime.now(UTC)
         await self._db.commit()
